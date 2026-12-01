@@ -3,6 +3,7 @@ package snuffle
 import (
 	"math"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -738,5 +739,41 @@ func TestPostHogHistogramDeltaNaNSum(test *testing.T) {
 	got := histogramSeriesByName(builder.finish())["test_duration_seconds_sum|"]
 	if len(got) != 4 || got[0] != (samplePoint{t: 1000, v: 2}) || got[1].t != 2000 || !math.IsNaN(got[1].v) || isStaleSampleValue(got[1].v) || got[2] != (samplePoint{t: 3000, v: 3}) || got[3] != (samplePoint{t: 4000, v: 4}) {
 		test.Fatalf("delta sum with NaN = %v", got)
+	}
+}
+
+// A broad selector reads _bucket, _count and _sum of a row in one call. A row
+// the _bucket read rejects because it has no buckets still gives its _count
+// and _sum.
+func TestPostHogHistogramBucketlessRowKeepsCountAndSum(test *testing.T) {
+	sample := histogramTestSample()
+	sample.bounds, sample.counts = nil, nil
+	broad := []*labels.Matcher{labels.MustNewMatcher(labels.MatchRegexp, labels.MetricName, "test_duration_seconds_.*")}
+	builder := newPostHogHistogramSeriesBuilder(histogramTestConfig(), broad, true)
+	if err := builder.add(sample, []string{"_bucket", "_count", "_sum"}); err != nil {
+		test.Fatal(err)
+	}
+	var names []string
+	for _, meta := range builder.series {
+		names = append(names, meta.labels.Get(labels.MetricName))
+	}
+	slices.Sort(names)
+	if !slices.Equal(names, []string{"test_duration_seconds_count", "test_duration_seconds_sum"}) {
+		test.Fatalf("series = %v, want _count and _sum", names)
+	}
+}
+
+// An exact _bucket selector over a histogram stored without buckets returns no
+// series instead of failing the query.
+func TestPostHogHistogramBucketlessRowHasNoBucketSeries(test *testing.T) {
+	sample := histogramTestSample()
+	sample.bounds, sample.counts = nil, nil
+	exact := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, "test_duration_seconds_bucket")}
+	builder := newPostHogHistogramSeriesBuilder(histogramTestConfig(), exact, true)
+	if err := builder.add(sample, []string{"_bucket"}); err != nil {
+		test.Fatal(err)
+	}
+	if len(builder.series) != 0 {
+		test.Fatalf("series = %d, want none", len(builder.series))
 	}
 }

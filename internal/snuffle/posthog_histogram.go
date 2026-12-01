@@ -483,6 +483,12 @@ func (builder *postHogHistogramSeriesBuilder) addSample(sample postHogHistogramS
 	for _, suffix := range suffixes {
 		switch suffix {
 		case "_bucket":
+			// A histogram stored without buckets (OTLP allows it) has no
+			// _bucket series; its _count and _sum are still read. Any other
+			// invalid row fails or is skipped whole, as add decides.
+			if len(sample.bounds) == 0 && len(sample.counts) == 0 {
+				continue
+			}
 			buckets, err := postHogHistogramBuckets(sample)
 			if err != nil {
 				return err
