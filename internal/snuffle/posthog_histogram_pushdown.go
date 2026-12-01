@@ -206,7 +206,7 @@ func (s *Server) planHistogramPushdown(ctx context.Context, query string, times 
 		return "", nil, false, nil
 	}
 	expr = replaceHistogramPushdownCalls(expr, replacements)
-	return expr.String(), &histogramPushdownQueryable{inner: s.queryable, series: series}, true, nil
+	return printPreparedQuery(expr), &histogramPushdownQueryable{inner: s.queryable, series: series}, true, nil
 }
 
 // replaceHistogramPushdownCalls swaps each replaced call for its selector.

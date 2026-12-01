@@ -75,7 +75,13 @@ func (s *Server) resolveMetricNames(ctx context.Context, query string, start, en
 	if !changed {
 		return query, nil
 	}
-	// default_rollup prints as the engine function it wraps; print its own name.
+	return printPreparedQuery(expr), nil
+}
+
+// printPreparedQuery prints a parsed prepared query. default_rollup prints as
+// the engine function it wraps, which takes fewer arguments, so it gets its
+// own name back first.
+func printPreparedQuery(expr parser.Expr) string {
 	parser.Inspect(expr, func(node parser.Node, _ []parser.Node) error {
 		if call, ok := node.(*parser.Call); ok && call.Func == parser.Functions[metricsQLInternalPrefix+"default_rollup"] {
 			named := *call.Func
@@ -84,7 +90,7 @@ func (s *Server) resolveMetricNames(ctx context.Context, query string, start, en
 		}
 		return nil
 	})
-	return expr.String(), nil
+	return expr.String()
 }
 
 // resolveMetricNameMatcherSets resolves the __name__ matchers of each set of
