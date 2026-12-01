@@ -633,3 +633,19 @@ func TestPostHogLabelMapPrefersScrapedServiceName(t *testing.T) {
 		t.Fatalf("OTLP service_name = %q, want checkout", got["service_name"])
 	}
 }
+
+// The SQL filters skip an empty metric name, so it must not bound the set:
+// a fast path would then aggregate every metric the other matchers select.
+func TestMetricNameSetIgnoresEmptyName(t *testing.T) {
+	for _, matchers := range [][]*labels.Matcher{
+		{labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, ""), labels.MustNewMatcher(labels.MatchEqual, "inst", "a")},
+		{labels.MustNewMatcher(labels.MatchRegexp, labels.MetricName, "|a")},
+	} {
+		if names, ok := metricNameSet(matchers); ok {
+			t.Errorf("metricNameSet(%v) = %v, want unbounded", matchers, names)
+		}
+	}
+	if names, ok := metricNameSet([]*labels.Matcher{labels.MustNewMatcher(labels.MatchRegexp, labels.MetricName, "a|b")}); !ok || len(names) != 2 {
+		t.Errorf("metricNameSet(a|b) = %v, %v, want [a b]", names, ok)
+	}
+}

@@ -802,7 +802,8 @@ func metricNameSet(matchers []*labels.Matcher) ([]string, bool) {
 			bounded = len(names) > 0
 		}
 	}
-	if !bounded {
+	// The SQL filters skip an empty name, so it bounds nothing.
+	if !bounded || slices.Contains(names, "") {
 		return nil, false
 	}
 	return slices.DeleteFunc(names, func(name string) bool { return !matchesAllMetricName(name, matchers) }), true

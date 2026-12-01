@@ -117,7 +117,13 @@ func assertMetricNameRegex(test *testing.T) {
 			struct {
 				query string
 				want  map[string]float64
-			}{`sum(rate({__name__=~"eng052hist_.*_count"}[5m]))`, map[string]float64{"": 1.0 / 30}})
+			}{`sum(rate({__name__=~"eng052hist_.*_count"}[5m]))`, map[string]float64{"": 1.0 / 30}},
+			// An empty name matches no stored metric; it must not drop the
+			// name filter from the PostHog SQL.
+			struct {
+				query string
+				want  map[string]float64
+			}{`sum({__name__="",inst="a"})`, map[string]float64{}})
 	}
 	for _, tc := range cases {
 		test.Run(tc.query, func(test *testing.T) {
