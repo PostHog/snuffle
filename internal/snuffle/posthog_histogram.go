@@ -548,16 +548,24 @@ func (builder *postHogHistogramSeriesBuilder) addSample(sample postHogHistogramS
 	// The stale row of a classic histogram ends every component series. Its
 	// _sum is already StaleNaN.
 	stale := isPostHogStaleHistogram(sample)
+	// rowErr is a row the _bucket read rejects, such as an exponential
+	// histogram. The row's _count and _sum can still be read, so the other
+	// suffixes go on and the row counts as skipped once.
+	var rowErr error
 	for _, suffix := range suffixes {
 		switch suffix {
 		case "_bucket":
 			// A histogram stored without buckets (OTLP allows it) has no
-			// _bucket series; its _count and _sum are still read. Any other
-			// invalid row fails or is skipped whole, as add decides.
+			// _bucket series; its _count and _sum are still read.
 			if len(sample.bounds) == 0 && len(sample.counts) == 0 {
 				continue
 			}
 			buckets, err := postHogHistogramBuckets(sample)
+			var invalid invalidPostHogHistogramError
+			if errors.As(err, &invalid) && invalid.row {
+				rowErr = err
+				continue
+			}
 			if err != nil {
 				return err
 			}
@@ -604,7 +612,7 @@ func (builder *postHogHistogramSeriesBuilder) addSample(sample postHogHistogramS
 			}
 		}
 	}
-	return nil
+	return rowErr
 }
 
 func (builder *postHogHistogramSeriesBuilder) addPoint(source *postHogHistogramSourceSeries, sample postHogHistogramSample, seriesKey postHogHistogramSeriesKey, value float64) (*seriesMeta, error) {

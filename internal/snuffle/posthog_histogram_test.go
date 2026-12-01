@@ -897,3 +897,36 @@ func TestPostHogHistogramStaleRowEndsEverySuffix(test *testing.T) {
 		})
 	}
 }
+
+// A broad selector reads _bucket, _count and _sum of a row in one call. An
+// exponential row, which the _bucket read rejects, still gives its _count and
+// _sum and counts as skipped once. A row stored without buckets has no _bucket
+// series and is not skipped.
+func TestPostHogHistogramRejectedBucketsKeepCountAndSum(test *testing.T) {
+	exponential := histogramTestSample()
+	exponential.counts = append(exponential.counts, 0)
+	exponential.exponential = true
+	bucketless := histogramTestSample()
+	bucketless.bounds, bucketless.counts = nil, nil
+	for name, sample := range map[string]postHogHistogramSample{"exponential": exponential, "bucketless": bucketless} {
+		wantSkipped := int64(0)
+		if sample.exponential {
+			wantSkipped = 1
+		}
+		test.Run(name, func(test *testing.T) {
+			broad := []*labels.Matcher{labels.MustNewMatcher(labels.MatchRegexp, labels.MetricName, "test_duration_seconds_.*")}
+			builder := newPostHogHistogramSeriesBuilder(histogramTestConfig(), broad, true)
+			if err := builder.add(sample, []string{"_bucket", "_count", "_sum"}); err != nil {
+				test.Fatal(err)
+			}
+			var names []string
+			for _, meta := range builder.series {
+				names = append(names, meta.labels.Get(labels.MetricName))
+			}
+			slices.Sort(names)
+			if builder.skippedRows != wantSkipped || !slices.Equal(names, []string{"test_duration_seconds_count", "test_duration_seconds_sum"}) {
+				test.Fatalf("skipped rows = %d, series = %v, want %d and _count, _sum", builder.skippedRows, names, wantSkipped)
+			}
+		})
+	}
+}
