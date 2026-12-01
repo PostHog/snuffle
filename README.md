@@ -752,7 +752,7 @@ accepted as a fallback for `CH_LOG_SCHEMA_LAYOUT`.
 | `CH_AGGREGATE_MAX_THREADS` | `1` | ClickHouse `max_threads` for pushed-down instant aggregations; `0` leaves the ClickHouse default |
 | `SNUFFLE_RANGE_PUSHDOWN` | `true` | Enable SQL range fast paths: native selectors, counter and basic over-time rollups, aggregations (including nested counts), scalar arithmetic, plain `or` unions, and outer `running_sum`; PostHog aggregate rollups are also supported. Unsupported expressions and native histogram data use the engine. `false` keeps every range query in the engine |
 | `CH_RANGE_QUERY_MAX_THREADS` | `8` | ClickHouse `max_threads` for range pushdowns and PostHog-layout sample reads; `0` leaves the ClickHouse default |
-| `CH_RANGE_PUSHDOWN_MAX_EXPANSION` | `512` | Maximum sample-to-step expansion for range pushdown (including lookback history for native queries); wider windows use the engine |
+| `CH_RANGE_PUSHDOWN_MAX_EXPANSION` | `512` | Maximum sample-to-step expansion for range pushdown (including lookback history for native queries); wider windows use the engine. A bare selector on the native path reads `step + 2×lookback` before each step, so with the default 5m lookback it uses the engine below a step of about 1.2s |
 | `SNUFFLE_RANGE_CACHE_MAX_BYTES` | `0` | Memory limit of the [range result cache](#range-result-cache) in bytes; `0` disables the cache |
 | `SNUFFLE_RANGE_CACHE_OFFSET` | `5m` | Age below which the range result cache does not keep a step, because samples can still arrive |
 | `SNUFFLE_RANGE_CACHE_TTL` | `1h` | Time after which a range result cache entry expires and every step is evaluated again |

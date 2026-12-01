@@ -246,6 +246,9 @@ func (p *nativeRangePlan) rollup(expr *parser.Call, sumContributions bool) (stri
 		}
 		call = rangeRollupCall{name: expr.Func.Name, selector: selector, window: matrix.Range.Milliseconds(), matrix: matrix.Range.Milliseconds(), step: p.step, lookback: p.cfg.LookbackDelta.Milliseconds(), offset: selector.OriginalOffset.Milliseconds()}
 	}
+	// Every step's points must cover the whole matrix: a bare selector's sample
+	// interval comes from its second lookback. With the default 5m lookback and
+	// limit, bare selectors therefore use the engine below a step of about 1.2s.
 	if (call.matrix+p.step-1)/p.step+1 > int64(p.cfg.RangePushdownMaxExpansion) {
 		return "", false
 	}
