@@ -1822,11 +1822,15 @@ func logQLRawStreamSelectSQL(cfg Config, selector logQLSelector, startNS, endNS 
 func logQLRawOrderLimitSQL(cfg Config, observedColumn, order string, limit int) string {
 	sql := fmt.Sprintf("ORDER BY timestamp %s, %s DESC LIMIT %d", order, observedColumn, limit)
 	if cfg.LogQueryNoTopKSetting {
-		// Servers that predate the setting reject it as UNKNOWN_SETTING.
 		return sql
 	}
-	return sql + " SETTINGS query_plan_max_limit_for_top_k_optimization = 10000"
+	return sql + logQLTopKSetting
 }
+
+// logQLTopKSetting ends raw log queries. Servers that predate the setting
+// reject it as UNKNOWN_SETTING; queryWhenNotBusy then reruns the query
+// without it.
+const logQLTopKSetting = " SETTINGS query_plan_max_limit_for_top_k_optimization = 10000"
 
 func logQLLogsSourceSQL(cfg Config, where []string) string {
 	if cfg.postHogLogSchemaLayout() {
