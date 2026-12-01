@@ -59,7 +59,6 @@ func assertRangeCacheMatchesUncachedResults(t *testing.T, ctx context.Context, r
 	}
 	queries := []string{
 		`sum(rate(M[2m])) by (code)`,
-		`sum(increase(M[5m]))`,
 		`M`,
 		`count(M) by (job)`,
 		`max_over_time(M[3m])`,

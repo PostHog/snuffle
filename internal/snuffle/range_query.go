@@ -235,6 +235,15 @@ func (s *Server) rangeCacheable(query string, prepared metricsQLQuery, start, en
 			if selector.Timestamp != nil || selector.StartOrEnd != 0 || selector.OriginalOffset < 0 || selector.OriginalOffsetExpr != nil || selector.RangeExpr != nil || selector.StepExpr != nil {
 				cacheable = false
 			}
+		case *parser.Call:
+			// increase and delta read the sample after each window to decide a
+			// new counter's first increase (metricsQLWithNextSample and both
+			// pushdowns), so a step can change when a later sample arrives.
+			// ponytail: never cached, even when offset far enough back to be
+			// settled; cache them once the cutoff accounts for the next sample.
+			if selector.Func.Name == metricsQLInternalPrefix+"increase" || selector.Func.Name == metricsQLInternalPrefix+"delta" {
+				cacheable = false
+			}
 		}
 		return nil
 	})
