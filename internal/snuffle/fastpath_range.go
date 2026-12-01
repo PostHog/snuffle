@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
 )
@@ -107,6 +109,11 @@ func (s *Server) tryFastRangeGroups(ctx context.Context, prepared metricsQLQuery
 	}
 	call, ok := parseRangeRollupCall(aggregate.Expr, step, s.cfg.LookbackDelta)
 	if !ok || !postHogMatchersPushdownSafe(call.selector.LabelMatchers) {
+		return nil, false, nil
+	}
+	// Every rollup but a bare selector drops the metric name, so grouping by
+	// __name__ makes one group; the pushdown would group by the stored name.
+	if call.name != "default_rollup" && slices.Contains(aggregate.Grouping, labels.MetricName) {
 		return nil, false, nil
 	}
 	// The grid holds the step times the aggregate is evaluated at. An offset

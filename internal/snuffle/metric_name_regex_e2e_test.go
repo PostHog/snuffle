@@ -110,6 +110,10 @@ func assertMetricNameRegex(test *testing.T) {
 		{`sum(rate({__name__=~"eng052_r.*",` + relnames + `}[1h]))`, map[string]float64{"": 1.0 / 3}},
 		{`sum(rate({__name__!~"eng052_w.*",inst="a"}[5m]))`, map[string]float64{"": 1.0 / 3}},
 		{`sum by (__name__) (rate({__name__=~"eng052_.*_total",inst="a"}[5m]) keep_metric_names)`, map[string]float64{"eng052_reads_total": 1.0 / 3, "eng052_writes_total": 2.0 / 3}},
+		// Arithmetic drops the metric name too (the instant union pushdown).
+		{`count by (__name__) ({__name__=~"eng052_r.*_total",inst="a"} * 2)`, map[string]float64{"": 4}},
+		// rate drops the metric name, so the group has no __name__ label.
+		{`sum by (__name__) (rate({__name__=~"eng052_r.*_total",inst="a"}[5m]))`, map[string]float64{"": 1.0 / 3}},
 		{`count({__name__=~"eng052_.*",inst="a"})`, map[string]float64{"": 8}},
 	}
 	if postHog {
