@@ -212,7 +212,7 @@ func newBridgeMetrics() *bridgeMetrics {
 		clickHouseQueries: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "snuffle",
 			Name:      "clickhouse_queries_total",
-			Help:      "Total ClickHouse queries issued by the bridge.",
+			Help:      "Total ClickHouse queries issued by the bridge, by status: ok, canceled (client went away), timeout, limit (a series or sample limit stopped it) or error (ClickHouse or Snuffle failed).",
 		}, []string{"status"}),
 		clickHouseQueryLatency: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: "snuffle",
