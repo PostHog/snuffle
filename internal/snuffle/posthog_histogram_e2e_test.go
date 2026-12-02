@@ -180,7 +180,9 @@ func TestPostHogHistogramEndToEnd(test *testing.T) {
 			}
 			stats := &promRequestStats{}
 			actual, handled, err := compactServer.tryCompactHistogramRange(withPromRequestStats(ctx, stats), prepared.query, start, end, step)
-			if err != nil || !handled || stats.clickHouseQueries.Load() != 2 {
+			// The histogram lookup, metadata and the summed buckets, or for a
+			// plan the summed read hands back, also the streaming read.
+			if err != nil || !handled || stats.clickHouseQueries.Load() < 3 || stats.clickHouseQueries.Load() > 4 {
 				test.Fatalf("compact query: handled=%v queries=%d error=%v", handled, stats.clickHouseQueries.Load(), err)
 			}
 			engineQuery, err := compactServer.engine.NewRangeQuery(ctx, compactServer.queryable, promql.NewPrometheusQueryOpts(false, serverCfg.LookbackDelta), prepared.query, start, end, step)
@@ -219,7 +221,7 @@ func TestPostHogHistogramEndToEnd(test *testing.T) {
 	})
 	test.Run("packed binary trailing byte", func(test *testing.T) {
 		const count uint64 = 0x0a00000000000000
-		err := client.QueryRows(ctx, fmt.Sprintf("SELECT toUInt64(1), toInt64(1000), toFloat64(0), toUInt64(%d), formatRow('RowBinary', [toFloat64(1)], [toUInt64(0), toUInt64(%d)]), 'cumulative'", count, count), func(row clickHouseRow) error {
+		err := client.QueryRows(ctx, fmt.Sprintf("SELECT toUInt64(1), toInt64(1000), toFloat64(0), toUInt64(%d), formatRow('RowBinary', [toFloat64(1)], [toUInt64(0), toUInt64(%d)]), 'cumulative', toUInt8(0)", count, count), func(row clickHouseRow) error {
 			var sample postHogHistogramSample
 			if err := sample.scanPacked(row); err != nil {
 				return err

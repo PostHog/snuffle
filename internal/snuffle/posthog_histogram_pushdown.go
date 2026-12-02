@@ -175,16 +175,28 @@ func (s *Server) planHistogramPushdown(ctx context.Context, query string, times 
 	// budget is the number of points the candidates may materialize between
 	// them; every series holds one point per evaluation time.
 	budget := s.cfg.MaxSamples
+	// Identical calls (a group_left join holds its one side twice) share one
+	// pushdown, so they cost one query and one budget charge.
+	pushedNames := make(map[string]string, len(candidates))
 	for index, candidate := range candidates {
-		name := histogramPushdownPrefix + strconv.Itoa(index) + candidate.alias.suffix
-		metas, ok, err := s.histogramPushdownSeries(ctx, candidate, times, name, &budget)
-		if err != nil {
-			return "", nil, false, err
+		key := candidate.call.String()
+		name, seen := pushedNames[key]
+		if !seen {
+			name = histogramPushdownPrefix + strconv.Itoa(index) + candidate.alias.suffix
+			metas, ok, err := s.histogramPushdownSeries(ctx, candidate, times, name, &budget)
+			if err != nil {
+				return "", nil, false, err
+			}
+			if !ok {
+				name = ""
+			} else {
+				series[name] = metas
+			}
+			pushedNames[key] = name
 		}
-		if !ok {
+		if name == "" {
 			continue
 		}
-		series[name] = metas
 		replacements[candidate.call] = &parser.VectorSelector{
 			Name:          name,
 			LabelMatchers: []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, name)},
@@ -194,7 +206,7 @@ func (s *Server) planHistogramPushdown(ctx context.Context, query string, times 
 		return "", nil, false, nil
 	}
 	expr = replaceHistogramPushdownCalls(expr, replacements)
-	return expr.String(), &histogramPushdownQueryable{inner: s.queryable, series: series}, true, nil
+	return printPreparedQuery(expr), &histogramPushdownQueryable{inner: s.queryable, series: series}, true, nil
 }
 
 // replaceHistogramPushdownCalls swaps each replaced call for its selector.
@@ -420,7 +432,15 @@ func histogramPushdownSQL(cfg Config, alias postHogHistogramAlias, matchers []*l
 		"SELECT series_fingerprint AS series_id, toUnixTimestamp64Milli(timestamp) AS ts, value AS sum_value, count AS observations, histogram_counts, histogram_bounds, aggregation_temporality, metric_type FROM %s",
 		postHogSampleRowsFrom(cfg, where, true),
 	)
-	bad := "aggregation_temporality != 'delta' OR metric_type != 'histogram'"
+	// A row whose bucket counts do not fit its bounds is skipped by every
+	// suffix, so the _count and _sum reads fall back to the general path on it
+	// like the _bucket read does.
+	const layout = "length(histogram_counts) != length(histogram_bounds) + 1" +
+		" OR arraySum(histogram_counts) != observations" +
+		" OR NOT arrayAll(b -> isFinite(b), histogram_bounds)" +
+		" OR (length(histogram_bounds) > 1 AND arrayMin(arrayPopFront(arrayDifference(histogram_bounds))) <= 0)"
+	const other = "aggregation_temporality != 'delta' OR metric_type != 'histogram'"
+	bad := other + " OR (" + layout + ")"
 	f, l, st, w := strconv.FormatInt(first, 10), strconv.FormatInt(last, 10), strconv.FormatInt(step, 10), strconv.FormatInt(window, 10)
 	cell := fmt.Sprintf(
 		"least(%[1]s + toInt64(ceil((ts - %[1]s) / %[2]s)) * %[2]s, %[1]s - %[3]s + toInt64(ceil((ts - %[1]s + %[3]s) / %[2]s)) * %[2]s)",
@@ -429,6 +449,9 @@ func histogramPushdownSQL(cfg Config, alias postHogHistogramAlias, matchers []*l
 	inWindow := fmt.Sprintf("ts > %s - %s AND ts <= %s", f, w, l)
 	const settings = " SETTINGS short_circuit_function_evaluation = 'disable'"
 	if alias.suffix != "_bucket" {
+		// A histogram stored without buckets (empty bounds and counts) is valid
+		// for _count and _sum.
+		bad = other + " OR ((length(histogram_counts) > 0 OR length(histogram_bounds) > 0) AND (" + layout + "))"
 		value := "toFloat64(observations)"
 		if alias.suffix == "_sum" {
 			value = "toFloat64(sum_value)"
@@ -438,10 +461,6 @@ func histogramPushdownSQL(cfg Config, alias postHogHistogramAlias, matchers []*l
 			cell, bad, value, rowsSQL, inWindow, settings,
 		)
 	}
-	bad += " OR length(histogram_counts) != length(histogram_bounds) + 1" +
-		" OR arraySum(histogram_counts) != observations" +
-		" OR NOT arrayAll(b -> isFinite(b), histogram_bounds)" +
-		" OR (length(histogram_bounds) > 1 AND arrayMin(arrayPopFront(arrayDifference(histogram_bounds))) <= 0)"
 	// Bucket counts are integers, so ClickHouse sums the count arrays of each
 	// series, bound layout and cell first and expands buckets only for the
 	// sums. The layout and array length are in the key, so sumForEach always

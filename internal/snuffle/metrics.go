@@ -67,6 +67,8 @@ type bridgeMetrics struct {
 
 	queryTagsRejected *prometheus.CounterVec
 
+	histogramRowsSkipped prometheus.Counter
+
 	selfScrapes       *prometheus.CounterVec
 	selfScrapeLatency *prometheus.HistogramVec
 	selfScrapeSeries  prometheus.Gauge
@@ -210,7 +212,7 @@ func newBridgeMetrics() *bridgeMetrics {
 		clickHouseQueries: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "snuffle",
 			Name:      "clickhouse_queries_total",
-			Help:      "Total ClickHouse queries issued by the bridge.",
+			Help:      "Total ClickHouse queries issued by the bridge, by status: ok, canceled (client went away), timeout, limit (a series or sample limit stopped it) or error (ClickHouse or Snuffle failed).",
 		}, []string{"status"}),
 		clickHouseQueryLatency: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: "snuffle",
@@ -271,6 +273,12 @@ func newBridgeMetrics() *bridgeMetrics {
 			Name:      "query_tags_rejected_total",
 			Help:      "Caller query tags dropped from log_comment, by reason.",
 		}, []string{"reason"}),
+
+		histogramRowsSkipped: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: "snuffle",
+			Name:      "posthog_histogram_rows_skipped_total",
+			Help:      "Stored histogram rows that queries skipped because their bucket layout is malformed.",
+		}),
 
 		selfScrapes: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "snuffle",
@@ -339,6 +347,7 @@ func newBridgeMetrics() *bridgeMetrics {
 		m.clickHouseInsertBytes,
 		m.clickHouseInsertInflight,
 		m.queryTagsRejected,
+		m.histogramRowsSkipped,
 		m.selfScrapes,
 		m.selfScrapeLatency,
 		m.selfScrapeSeries,

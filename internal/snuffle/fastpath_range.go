@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
 )
@@ -109,6 +111,11 @@ func (s *Server) tryFastRangeGroups(ctx context.Context, prepared metricsQLQuery
 	if !ok || !postHogMatchersPushdownSafe(call.selector.LabelMatchers) {
 		return nil, false, nil
 	}
+	// Every rollup but a bare selector drops the metric name, so grouping by
+	// __name__ makes one group; the pushdown would group by the stored name.
+	if call.name != "default_rollup" && slices.Contains(aggregate.Grouping, labels.MetricName) {
+		return nil, false, nil
+	}
 	// The grid holds the step times the aggregate is evaluated at. An offset
 	// subquery evaluates it on the epoch-aligned grid that covers every
 	// shifted step and its matrix, as the engine does for subqueries.
@@ -136,7 +143,19 @@ func (s *Server) tryFastRangeGroups(ctx context.Context, prepared metricsQLQuery
 		return nil, false, err
 	}
 	if virtual {
+		if aggregate.Op == parser.COUNT && len(aggregate.Grouping) == 0 && call.name == "default_rollup" && !isSubquery {
+			return s.countHistogramBuckets(ctx, call, mint, maxt, evalStart, points)
+		}
 		return nil, false, nil
+	}
+	if call.name != "default_rollup" {
+		delta, err := s.postHogSelectsDelta(ctx, mint, maxt, call.selector.LabelMatchers)
+		if err != nil {
+			return nil, false, err
+		}
+		if delta {
+			return nil, false, nil
+		}
 	}
 	plan := newPostHogQueryPlanWithHistory(s.cfg, call.selector.LabelMatchers, aggregate.Grouping, mint, sampleMint, maxt, len(aggregate.Grouping) > 0)
 	// A sum of increase or delta adds each contribution, a NaN sample included.
@@ -667,4 +686,17 @@ func rangeAggregateSampleResults(groups []rangeAggregateGroup) []sampleResult {
 		results = append(results, sampleResult{Metric: group.metric, Values: values})
 	}
 	return results
+}
+
+// postHogSelectsDelta reports whether the selector can read a series with
+// delta temporality in the window. Counter functions read such a series as
+// window sums (see metricsQLRollup), which the range pushdown does not compute.
+func (s *Server) postHogSelectsDelta(ctx context.Context, mint, maxt int64, matchers []*labels.Matcher) (bool, error) {
+	where := append(postHogSeriesFilters(s.cfg, matchers, mint, maxt), "aggregation_temporality = 'delta'")
+	found := false
+	err := s.client.QueryRows(ctx, fmt.Sprintf("SELECT 1 FROM %s WHERE %s LIMIT 1", postHogSeriesTable(s.cfg), strings.Join(where, " AND ")), func(clickHouseRow) error {
+		found = true
+		return nil
+	})
+	return found, err
 }

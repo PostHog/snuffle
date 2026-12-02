@@ -3,6 +3,7 @@ package snuffle
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -111,5 +112,31 @@ func TestQueryRowsRetriesWithoutUnknownTopKSetting(t *testing.T) {
 	client = withBusyConn(t, conn)
 	if err := client.QueryRows(context.Background(), "SELECT 1 SETTINGS other = 1", func(clickHouseRow) error { return nil }); err == nil || len(conn.sql) != 1 {
 		t.Fatalf("other unknown settings: err=%v queries=%q, want the error after one query", err, conn.sql)
+	}
+}
+
+// Only ClickHouse or Snuffle failing counts as error: a client that went away,
+// a query that ran out of time and a query over a limit have their own status.
+func TestClickHouseQueryStatus(t *testing.T) {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tc := range []struct {
+		ctx  context.Context
+		err  error
+		want string
+	}{
+		{context.Background(), nil, "ok"},
+		{context.Background(), context.Canceled, "canceled"},
+		{canceled, errors.New("read: connection reset by peer"), "canceled"},
+		{context.Background(), fmt.Errorf("query: %w", context.DeadlineExceeded), "timeout"},
+		{context.Background(), &clickhouse.Exception{Code: 159, Name: "TIMEOUT_EXCEEDED"}, "timeout"},
+		{context.Background(), seriesLimitError(100), "limit"},
+		{context.Background(), fmt.Errorf("handle clickhouse query row 3: %w", errors.New("histogram sample limit exceeded (1000); shorten the time range or tighten matchers")), "limit"},
+		{context.Background(), &clickhouse.Exception{Code: 241, Name: "MEMORY_LIMIT_EXCEEDED"}, "error"},
+		{context.Background(), errors.New("dial tcp: connection refused"), "error"},
+	} {
+		if got := clickHouseQueryStatus(tc.ctx, tc.err); got != tc.want {
+			t.Errorf("clickHouseQueryStatus(%v) = %q, want %q", tc.err, got, tc.want)
+		}
 	}
 }

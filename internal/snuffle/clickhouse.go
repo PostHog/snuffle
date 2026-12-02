@@ -194,10 +194,8 @@ func (c *ClickHouseClient) queryRows(ctx context.Context, sql string, handle fun
 		defer c.metrics.clickHouseQueryInflight.Dec()
 	}
 	defer func() {
-		status := "ok"
-		if err != nil {
-			status = "error"
-		} else {
+		status := clickHouseQueryStatus(ctx, err)
+		if err == nil {
 			markClickHouseAccepted(ctx)
 		}
 		scanned := int64(scannedRows.Load())
@@ -251,6 +249,28 @@ func clickHouseQueryError(err error, context string) error {
 	return fmt.Errorf("%s: %w", context, err)
 }
 
+// clickHouseQueryStatus labels a finished query for snuffle_clickhouse_queries_total
+// and snuffle_clickhouse_query_duration_seconds: ok; canceled when the client went
+// away; timeout when the query ran out of time; limit when a series or sample
+// limit stopped it (the query's fault, not ClickHouse's); error otherwise, which
+// is ClickHouse or Snuffle failing.
+func clickHouseQueryStatus(ctx context.Context, err error) string {
+	var exception *clickhouse.Exception
+	switch {
+	case err == nil:
+		return "ok"
+	case errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) ||
+		errors.As(err, &exception) && exception.Code == clickHouseTimeoutExceeded:
+		return "timeout"
+	case strings.Contains(err.Error(), " limit exceeded ("):
+		// Every series, sample and alias limit error reads "<kind> limit exceeded (<n>); …".
+		return "limit"
+	}
+	return "error"
+}
+
 // clickHouseBusyBackoff is the wait before each retry of a query that
 // ClickHouse rejected with TOO_MANY_SIMULTANEOUS_QUERIES.
 var clickHouseBusyBackoff = []time.Duration{50 * time.Millisecond, 200 * time.Millisecond, 800 * time.Millisecond}
@@ -259,6 +279,20 @@ const (
 	clickHouseTooManySimultaneousQueries = 202
 	clickHouseUnknownSetting             = 115
 )
+
+// ClickHouse error codes for a query that used more memory or time than its
+// limits allow.
+const (
+	clickHouseTimeoutExceeded     = 159
+	clickHouseMemoryLimitExceeded = 241
+)
+
+// isClickHouseResourceError reports whether err is ClickHouse refusing a
+// query for its memory use or running time.
+func isClickHouseResourceError(err error) bool {
+	var exception *clickhouse.Exception
+	return errors.As(err, &exception) && (exception.Code == clickHouseTimeoutExceeded || exception.Code == clickHouseMemoryLimitExceeded)
+}
 
 // queryWhenNotBusy starts a query, retrying while ClickHouse rejects it for
 // too many simultaneous queries for the user. ClickHouse refuses such a query

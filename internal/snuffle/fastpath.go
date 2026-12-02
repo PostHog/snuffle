@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -229,6 +230,15 @@ func (s *Server) postHogAggregateUnionPlan(expr *parser.AggregateExpr, start, en
 	if !postHogGroupingSupported(expr.Grouping) {
 		return nil, false
 	}
+	// Arithmetic and rollups drop the metric name, so grouping their result by
+	// __name__ makes one group; the plan would group by the stored name.
+	if slices.Contains(expr.Grouping, labels.MetricName) {
+		for _, branch := range branches {
+			if branch.kind != seriesExprSelector || !branch.transform.identity() {
+				return nil, false
+			}
+		}
+	}
 	useSeries := postHogNeedsSeriesLookup(nil, expr.Grouping)
 	for _, unionSelector := range selectors {
 		if postHogNeedsSeriesLookup(unionSelector.LabelMatchers, nil) {
@@ -444,6 +454,15 @@ func (s *Server) tryFastInstantSeriesExprAggregate(ctx context.Context, expr *pa
 	}
 	if len(branches) == 1 && branches[0].kind == instantSeriesSelector && branches[0].transform.identity() {
 		return queryData{}, false, nil
+	}
+	// Arithmetic and rollups drop the metric name, so grouping their result by
+	// __name__ makes one group; the label index would group by the stored name.
+	if groupingHasMetricName(expr.Grouping) {
+		for _, branch := range branches {
+			if branch.kind != instantSeriesSelector || !branch.transform.identity() {
+				return queryData{}, false, nil
+			}
+		}
 	}
 
 	selectedProjection := []string{"id"}
@@ -1342,14 +1361,16 @@ func transformValueSQL(source string, transform scalarTransform) string {
 	if transform.identity() {
 		return source
 	}
-	return fmt.Sprintf("SELECT id, %s AS value FROM (%s)", transform.apply("value"), source)
+	// 0/0 is NaN, which MetricsQL aggregations skip.
+	return fmt.Sprintf("SELECT id, value FROM (SELECT id, %s AS value FROM (%s)) WHERE NOT isNaN(value)", transform.apply("value"), source)
 }
 
 func transformGridValsSQL(gridExpr string, transform scalarTransform) string {
 	if transform.identity() {
 		return gridExpr
 	}
-	return fmt.Sprintf("arrayMap(x -> if(isNull(x), NULL, %s), %s)", transform.apply("x"), gridExpr)
+	value := transform.apply("x")
+	return fmt.Sprintf("arrayMap(x -> if(isNull(x) OR isNaN(%s), NULL, %s), %s)", value, value, gridExpr)
 }
 
 func aggregateSQL(expr *parser.AggregateExpr, valueColumn string) (string, bool) {

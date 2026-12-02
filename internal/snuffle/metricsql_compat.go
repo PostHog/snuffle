@@ -38,12 +38,12 @@ var metricsQLCounterFunctions = []string{"increase", "rate", "delta", "irate", "
 var metricsQLPureCounterFunctions = map[string]string{"increase_pure": "increase", "increase_prometheus": "increase"}
 
 // metricsQLDeltaWindowFunctions return the sum of the points in the window for
-// a delta histogram series. rate divides that sum by the window. The running
-// total of a delta series starts at the query range. The MetricsQL baseline
-// rules therefore miscount a series with no point shortly before the window.
+// a delta series. rate divides that sum by the window. The running total of a
+// delta series starts at the query range. The MetricsQL baseline rules
+// therefore miscount a series with no point shortly before the window.
 var metricsQLDeltaWindowFunctions = map[string]bool{"increase": true, "increase_pure": true, "increase_prometheus": true, "delta": true, "rate": true}
 
-// deltaSeriesOf returns the delta histogram series that the selector read with
+// deltaSeriesOf returns the delta series that the selector read with
 // these labels. It returns nil for a subquery, which has no storage series set.
 // It reads the series set that the engine leaves on the selector after it
 // expands the series. If the engine stops keeping it, delta series fall back
@@ -96,6 +96,10 @@ func init() {
 		}
 		return append(enh.Out, promql.Sample{F: sum}), nil
 	}
+	parser.Functions[metricsQLGroupJoinName] = &parser.Function{Name: metricsQLGroupJoinName, ArgTypes: []parser.ValueType{parser.ValueTypeVector, parser.ValueTypeVector, parser.ValueTypeString}, Variadic: -1, ReturnType: parser.ValueTypeVector}
+	promql.FunctionCalls[metricsQLGroupJoinName] = metricsQLGroupJoin
+	parser.Functions[metricsQLGroupJoinEndName] = &parser.Function{Name: metricsQLGroupJoinEndName, ArgTypes: []parser.ValueType{parser.ValueTypeVector}, ReturnType: parser.ValueTypeVector}
+	promql.FunctionCalls[metricsQLGroupJoinEndName] = metricsQLGroupJoinEnd
 	parser.Functions[metricsQLInternalPrefix+"default_rollup"] = &parser.Function{Name: metricsQLDefaultRollupName, ArgTypes: rollupArgTypes, ReturnType: parser.ValueTypeVector}
 	original := promql.FunctionCalls[metricsQLDefaultRollupName]
 	rollup := metricsQLRollup("default_rollup", original)
@@ -464,9 +468,225 @@ func (r metricsQLRewriter) rewrite(expr *metricsql.Expr, step time.Duration, ins
 		if err := r.rewrite(&e.Left, step, instant); err != nil {
 			return err
 		}
-		return r.rewrite(&e.Right, step, instant)
+		if err := r.rewrite(&e.Right, step, instant); err != nil {
+			return err
+		}
+		rewriteGroupJoin(expr, e, groupJoinPointsBucket(r.pointsPerSeries(step, instant)))
 	}
 	return nil
+}
+
+// metricsQLGroupJoinName pairs each series on the many side of a group_left
+// or group_right join with each one-side series of its match group, and sets
+// the copied labels of that series.
+const metricsQLGroupJoinName = metricsQLInternalPrefix + "group_join"
+
+// metricsQLGroupJoinEndName wraps the rewritten join and removes the label
+// that keeps its many-side series apart, see metricsQLGroupJoin.
+const metricsQLGroupJoinEndName = metricsQLInternalPrefix + "group_join_end"
+
+// metricsQLGroupJoinMarker holds the copied labels a many-side series had
+// before the join overwrote them. Series that differ only in those labels
+// would otherwise share a label set before the operator filters them.
+const metricsQLGroupJoinMarker = metricsQLInternalPrefix + "group_join_origin"
+
+// rewriteGroupJoin applies the VictoriaMetrics rule for group_left(l) and
+// group_right(l): one-side series of a match group that differ in l each give
+// a result, where Prometheus fails with many-to-many matching. The many side
+// becomes __snuffle_group_join(many, one, points, "on"|"ignoring",
+// matching..., "", copied...), where points is how many points the engine may
+// hold for each output series. The join matches on the copied labels too.
+// One-side series that also share l still fail, as in VictoriaMetrics.
+// ponytail: the engine evaluates the one side twice. A join function that also
+// applies the operator would evaluate it once, if that cost shows.
+func rewriteGroupJoin(slot *metricsql.Expr, e *metricsql.BinaryOpExpr, points int) {
+	join, group := strings.ToLower(e.JoinModifier.Op), strings.ToLower(e.GroupModifier.Op)
+	if (join != "group_left" && join != "group_right") || len(e.JoinModifier.Args) == 0 || group == "" || e.JoinModifierPrefix != nil {
+		return
+	}
+	many, one := &e.Left, e.Right
+	if join == "group_right" {
+		many, one = &e.Right, e.Left
+	}
+	// The one side is both an argument and the operand, so it is serialized
+	// twice. A join nested in it would double its whole subtree at every
+	// level and grow the query exponentially. Such a join keeps Prometheus'
+	// rule and still fails when a match group has several one-side series.
+	if containsGroupJoin(one) {
+		return
+	}
+	// A scalar operand is not an instant vector argument. Prometheus joins it
+	// with no matching labels, so the join keeps that rule.
+	if isScalarOperand(*many) || isScalarOperand(one) {
+		return
+	}
+	args := []metricsql.Expr{*many, one, &metricsql.StringExpr{S: strconv.Itoa(points)}, &metricsql.StringExpr{S: group}}
+	for _, name := range e.GroupModifier.Args {
+		args = append(args, &metricsql.StringExpr{S: name})
+	}
+	args = append(args, &metricsql.StringExpr{})
+	for _, name := range e.JoinModifier.Args {
+		args = append(args, &metricsql.StringExpr{S: name})
+	}
+	*many = &metricsql.FuncExpr{Name: metricsQLGroupJoinName, Args: args}
+	// The many side now carries the copied labels. Prometheus rejects a label
+	// in both on() and group_left(), so the join copies none.
+	copied := e.JoinModifier.Args
+	if group == "on" {
+		for _, name := range copied {
+			if !slices.Contains(e.GroupModifier.Args, name) {
+				e.GroupModifier.Args = append(e.GroupModifier.Args, name)
+			}
+		}
+	} else {
+		e.GroupModifier.Args = slices.DeleteFunc(slices.Clone(e.GroupModifier.Args), func(name string) bool { return slices.Contains(copied, name) })
+		// The marker is on the many side only, so the join must not match on it.
+		e.GroupModifier.Args = append(e.GroupModifier.Args, metricsQLGroupJoinMarker)
+	}
+	e.JoinModifier.Args = nil
+	*slot = &metricsql.FuncExpr{Name: metricsQLGroupJoinEndName, Args: []metricsql.Expr{e}}
+}
+
+// groupJoinPointsBucket rounds a point count up to a power of two, at most the
+// engine's cap. The count is written into the query text, and the range cache
+// compares the text for a range shifted by one step, so a count that follows
+// the range exactly would make every such query uncacheable. The budget a
+// bucket gives is at most twice as strict as the exact count.
+func groupJoinPointsBucket(points int) int {
+	bucket := 1
+	for bucket < points && bucket < metricsQLMaxPointsPerSeries {
+		bucket <<= 1
+	}
+	return min(bucket, metricsQLMaxPointsPerSeries)
+}
+
+// isScalarOperand reports whether expr is a number, a calculation on numbers,
+// or time(), pi() or scalar(): an operand Prometheus types as a scalar.
+func isScalarOperand(expr metricsql.Expr) bool {
+	if call, ok := expr.(*metricsql.FuncExpr); ok {
+		switch strings.ToLower(call.Name) {
+		case "scalar", "time", "pi":
+			return true
+		}
+	}
+	scalar := true
+	metricsql.VisitAll(expr, func(node metricsql.Expr) {
+		switch node.(type) {
+		case *metricsql.MetricExpr, *metricsql.RollupExpr, *metricsql.FuncExpr, *metricsql.AggrFuncExpr:
+			scalar = false
+		}
+	})
+	return scalar
+}
+
+func containsGroupJoin(expr metricsql.Expr) bool {
+	found := false
+	metricsql.VisitAll(expr, func(node metricsql.Expr) {
+		if call, ok := node.(*metricsql.FuncExpr); ok && call.Name == metricsQLGroupJoinName {
+			found = true
+		}
+	})
+	return found
+}
+
+func metricsQLGroupJoin(vectors []promql.Vector, _ promql.Matrix, args parser.Expressions, enh *promql.EvalNodeHelper) (promql.Vector, annotations.Annotations) {
+	points, err := strconv.Atoi(args[2].(*parser.StringLiteral).Val)
+	if err != nil {
+		panic(fmt.Errorf("invalid internal group join points: %w", err))
+	}
+	names := stringArgs(args[3:])
+	separator := slices.Index(names, "")
+	matching, copied := slices.Clone(names[1:separator]), names[separator+1:]
+	on := names[0] == "on"
+	if !on {
+		matching = append(matching, labels.MetricName)
+	}
+	slices.Sort(matching)
+	var buf []byte
+	signature := func(lset labels.Labels) string {
+		if on {
+			buf = lset.BytesWithLabels(buf, matching...)
+		} else {
+			buf = lset.BytesWithoutLabels(buf, matching...)
+		}
+		return string(buf)
+	}
+	// The copied labels of each one-side series, once per distinct value.
+	// Series that share them stay a duplicate for the join to reject.
+	groups := map[string][]labels.Labels{}
+	seen := map[string]map[string]struct{}{}
+	for _, sample := range vectors[1] {
+		key := signature(sample.Metric)
+		values := sample.Metric.MatchLabels(true, copied...)
+		id := values.String()
+		if _, dup := seen[key][id]; dup {
+			continue
+		}
+		if seen[key] == nil {
+			seen[key] = map[string]struct{}{}
+		}
+		seen[key][id] = struct{}{}
+		groups[key] = append(groups[key], values)
+	}
+	// The engine checks MaxSamples only after this function returns, and in a
+	// range query it first preallocates a point slice for each new output
+	// series. Refuse an expansion over the budget before allocating it, with
+	// each added series counted for all its points. A many-side series that
+	// pairs with one one-side series adds nothing: it is the series the engine
+	// already loaded and budgets, so a one-to-one join is never refused here.
+	limit := metricsQLMaxOutputSamples.Load()
+	if limit > 0 {
+		var added int64
+		for _, sample := range vectors[0] {
+			added += int64(max(len(groups[signature(sample.Metric)])-1, 0))
+		}
+		if added > limit/int64(max(points, 1)) {
+			panic(promql.ErrTooManySamples("group_left"))
+		}
+	}
+	var extra []labels.Labels
+	builder := labels.NewBuilder(labels.EmptyLabels())
+	for _, sample := range vectors[0] {
+		origin := sample.Metric.MatchLabels(true, copied...).String()
+		for index, values := range groups[signature(sample.Metric)] {
+			builder.Reset(sample.Metric)
+			builder.Set(metricsQLGroupJoinMarker, origin)
+			for _, name := range copied {
+				if value := values.Get(name); value != "" {
+					builder.Set(name, value)
+				} else {
+					builder.Del(name)
+				}
+			}
+			out := sample
+			out.Metric = builder.Labels()
+			enh.Out = append(enh.Out, out)
+			if index > 0 {
+				extra = append(extra, out.Metric)
+			}
+		}
+	}
+	// The same series at a later step reuses its point slice, so count the
+	// distinct series the join added across all steps of the query.
+	if limit > 0 && len(extra) > 0 {
+		if !quantilesSeriesFor(args[2].(*parser.StringLiteral)).admit(extra, []float64{0}, points, limit) {
+			panic(promql.ErrTooManySamples("group_left"))
+		}
+	}
+	return enh.Out, nil
+}
+
+// metricsQLGroupJoinEnd removes the marker label set by metricsQLGroupJoin.
+func metricsQLGroupJoinEnd(vectors []promql.Vector, _ promql.Matrix, _ parser.Expressions, enh *promql.EvalNodeHelper) (promql.Vector, annotations.Annotations) {
+	builder := labels.NewBuilder(labels.EmptyLabels())
+	for _, sample := range vectors[0] {
+		builder.Reset(sample.Metric)
+		builder.Del(metricsQLGroupJoinMarker)
+		out := sample
+		out.Metric = builder.Labels()
+		enh.Out = append(enh.Out, out)
+	}
+	return enh.Out, nil
 }
 
 func numberAsVector(expr metricsql.Expr) metricsql.Expr {
@@ -737,19 +957,41 @@ func metricsQLRollup(name string, histogramFallback promql.FunctionCall) promql.
 			}
 		}
 		start := end - window
-		if metricsQLDeltaWindowFunctions[name] {
+		series := seriesAfter(input, start)
+		first := len(points) - len(series.Floats)
+		if name != "default_rollup" {
 			if meta := deltaSeriesOf(vs, input.Metric); meta != nil {
-				value, ok := meta.deltaWindowSum(start, end)
-				if !ok {
-					return enh.Out, nil
+				if metricsQLDeltaWindowFunctions[name] {
+					// The window sum is the delta series' own increment: the
+					// first-sample rule for new counters (next) does not apply.
+					value, ok := meta.deltaWindowSum(start, end)
+					if !ok {
+						return enh.Out, nil
+					}
+					if name == "rate" {
+						value /= float64(window) / 1000
+					}
+					return append(enh.Out, promql.Sample{F: value}), nil
 				}
-				if name == "rate" {
-					value /= float64(window) / 1000
+				if name == "idelta" {
+					// The difference of the last two running totals is the
+					// last point's own value. Reading it from the totals, not
+					// from the matrix, keeps a lone point from returning the
+					// total since the start of the request.
+					value, ok := meta.deltaLastValue(start, end)
+					if !ok {
+						return enh.Out, nil
+					}
+					return append(enh.Out, promql.Sample{F: value}), nil
 				}
-				return append(enh.Out, promql.Sample{F: value}), nil
+				// irate reads the running total, as it reads the cumulative
+				// equivalent of the series.
+				if len(points) > 0 {
+					points = meta.deltaTotalPoints(points[0].T, end)
+					first = sort.Search(len(points), func(i int) bool { return points[i].T > start })
+				}
 			}
 		}
-		series := seriesAfter(input, start)
 		if name == "default_rollup" {
 			if len(series.Floats)+len(series.Histograms) == 0 || endsWithStaleMarker(series) {
 				return enh.Out, nil
@@ -768,7 +1010,6 @@ func metricsQLRollup(name string, histogramFallback promql.FunctionCall) promql.
 			}
 			return histogramFallback(nil, promql.Matrix{series}, parser.Expressions{&copySelector}, enh)
 		}
-		first := len(points) - len(series.Floats)
 		value := metricsQLCounterValue(name, points, first, start, maxPrev, lookback, next)
 		if math.IsNaN(value) {
 			return enh.Out, nil
@@ -986,6 +1227,101 @@ func metricsQLCounterValue(name string, points []promql.FPoint, first int, start
 		value /= seconds
 	}
 	return value
+}
+
+const metricsQLDropNaNName = metricsQLInternalPrefix + "drop_nan"
+
+func init() {
+	parser.Functions[metricsQLDropNaNName] = &parser.Function{Name: metricsQLDropNaNName, ArgTypes: []parser.ValueType{parser.ValueTypeVector}, ReturnType: parser.ValueTypeVector}
+	promql.FunctionCalls[metricsQLDropNaNName] = func(vectors []promql.Vector, _ promql.Matrix, _ parser.Expressions, enh *promql.EvalNodeHelper) (promql.Vector, annotations.Annotations) {
+		for _, sample := range vectors[0] {
+			if sample.H != nil || !math.IsNaN(sample.F) {
+				enh.Out = append(enh.Out, sample)
+			}
+		}
+		return enh.Out, nil
+	}
+	// MetricsQL rollups return no value where Prometheus returns NaN. Dropping it
+	// inside the rollup spares the aggregation operand another pass over its
+	// whole matrix, which would double the sample count the engine holds.
+	for name, function := range parser.Functions {
+		if strings.HasPrefix(name, metricsQLInternalPrefix) || name == metricsQLDefaultRollupName || function.ReturnType != parser.ValueTypeVector || !slices.Contains(function.ArgTypes, parser.ValueTypeMatrix) {
+			continue
+		}
+		if call := promql.FunctionCalls[name]; call != nil {
+			promql.FunctionCalls[name] = metricsQLRollupWithoutNaN(call)
+			metricsQLNaNFreeRollups[name] = true
+		}
+	}
+}
+
+// metricsQLNaNFreeRollups are the matrix-argument functions that return no
+// sample where the result would be NaN. The engine parser leaves them unwrapped.
+var metricsQLNaNFreeRollups = map[string]bool{}
+
+func metricsQLRollupWithoutNaN(call promql.FunctionCall) promql.FunctionCall {
+	return func(vectors []promql.Vector, matrix promql.Matrix, args parser.Expressions, enh *promql.EvalNodeHelper) (promql.Vector, annotations.Annotations) {
+		out, warnings := call(vectors, matrix, args, enh)
+		kept := out[:0]
+		for _, sample := range out {
+			if sample.H != nil || !math.IsNaN(sample.F) {
+				kept = append(kept, sample)
+			}
+		}
+		return kept, warnings
+	}
+}
+
+// metricsQLEngineParser parses queries for the engine. VictoriaMetrics treats
+// NaN as no value: aggregations skip it, `or` and union fill it from a later
+// operand, `and` does not match it and absent counts it as absent. Prometheus
+// keeps NaN, so one NaN series makes avg or sum NaN, which the response drops.
+// The parser wraps those operands in drop_nan. The fast paths parse with the
+// inner parser, so they still recognise their shapes.
+type metricsQLEngineParser struct {
+	parser.Parser
+}
+
+func (p metricsQLEngineParser) ParseExpr(input string) (parser.Expr, error) {
+	expr, err := p.Parser.ParseExpr(input)
+	if err != nil {
+		return nil, err
+	}
+	parser.Inspect(expr, func(node parser.Node, _ []parser.Node) error {
+		switch n := node.(type) {
+		case *parser.AggregateExpr:
+			n.Expr = metricsQLDropNaN(n.Expr)
+		case *parser.BinaryExpr:
+			if n.Op.IsSetOperator() {
+				n.LHS, n.RHS = metricsQLDropNaN(n.LHS), metricsQLDropNaN(n.RHS)
+			}
+		case *parser.Call:
+			if n.Func.Name == "absent" || n.Func.Name == metricsQLUnionName {
+				for index, arg := range n.Args {
+					n.Args[index] = metricsQLDropNaN(arg)
+				}
+			}
+		}
+		return nil
+	})
+	return expr, nil
+}
+
+// metricsQLDropNaN wraps expr in drop_nan unless it cannot return NaN. The
+// MetricsQL rollups drop NaN values, and leaving them unwrapped keeps
+// sum(rate(...)) and avg(deriv(...)) free of another pass. Selectors stay bare because absent
+// reads its labels from them.
+func metricsQLDropNaN(expr parser.Expr) parser.Expr {
+	switch e := unparenExpr(expr).(type) {
+	case *parser.VectorSelector, *parser.NumberLiteral:
+		return expr
+	case *parser.Call:
+		name, internal := strings.CutPrefix(e.Func.Name, metricsQLInternalPrefix)
+		if e.Func.Name == metricsQLDefaultRollupName || metricsQLNaNFreeRollups[e.Func.Name] || (internal && (slices.Contains(metricsQLCounterFunctions, name) || metricsQLPureCounterFunctions[name] != "")) {
+			return expr
+		}
+	}
+	return &parser.Call{Func: parser.Functions[metricsQLDropNaNName], Args: parser.Expressions{expr}, PosRange: expr.PositionRange()}
 }
 
 // MetricsQL returns numeric constants as vectors and removes NaN output points.

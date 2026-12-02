@@ -46,6 +46,7 @@ func (q *CHQuerier) selectPostHogSeriesSamples(ctx context.Context, mint, maxt i
 	if err := q.loadPostHogSamples(ctx, series, mint, maxt, latestOnly, matchers); err != nil {
 		return nil, err
 	}
+	setPostHogDeltaTotals(series)
 	// A series can be selected by its hour bucket and still have no sample in the
 	// window (a query in the past, or a stale latest sample). Drop it, as the
 	// former join did.
@@ -53,10 +54,20 @@ func (q *CHQuerier) selectPostHogSeriesSamples(ctx context.Context, mint, maxt i
 	return q.appendPostHogHistogramSeries(ctx, series, mint, maxt, matchers, true)
 }
 
+// setPostHogDeltaTotals builds the running total that counter functions read
+// for each delta series whose samples are loaded.
+func setPostHogDeltaTotals(series []*seriesMeta) {
+	for _, meta := range series {
+		if meta.delta {
+			meta.deltaTotals = postHogDeltaTotals(meta.samples)
+		}
+	}
+}
+
 // selectPostHogFloatSeries returns the float series matching the matchers,
 // with labels but without samples.
 func (q *CHQuerier) selectPostHogFloatSeries(ctx context.Context, mint, maxt int64, matchers ...*labels.Matcher) ([]*seriesMeta, error) {
-	sql := postHogSelectedSeriesSQL(q.queryable.cfg, matchers, mint, maxt, q.queryable.cfg.MaxSeries, nil)
+	sql := postHogSelectedSeriesSQL(q.queryable.cfg, matchers, mint, maxt, q.queryable.cfg.MaxSeries, []string{"aggregation_temporality = 'delta' AS delta"})
 	series := make([]*seriesMeta, 0, 1024)
 	// The scan stops at the limit, and matchers the SQL cannot express drop
 	// rows here, so the limit counts rows read, not series kept.
@@ -91,7 +102,8 @@ func scanPostHogSeries(row clickHouseRow, matchers []*labels.Matcher) (*seriesMe
 	var serviceName string
 	var resourceAttrs map[string]string
 	var attrs map[string]string
-	if err := row.Scan(&id, &metricName, &serviceName, &resourceAttrs, &attrs); err != nil {
+	var delta uint8
+	if err := row.Scan(&id, &metricName, &serviceName, &resourceAttrs, &attrs, &delta); err != nil {
 		return nil, err
 	}
 	labelMap := postHogLabelMap(metricName, serviceName, resourceAttrs, attrs)
@@ -103,6 +115,7 @@ func scanPostHogSeries(row clickHouseRow, matchers []*labels.Matcher) (*seriesMe
 		metricName: metricName,
 		labelMap:   labelMap,
 		labels:     labels.FromMap(labelMap),
+		delta:      delta == 1,
 	}, nil
 }
 
@@ -170,12 +183,18 @@ func decodeDeltaSamples(firstTS int64, deltas []int64, values []float64, samples
 
 const postHogSeriesIDsTable = "series_ids"
 
+// postHogLiteralIDLimit caps a literal fingerprint list. 4,000 fingerprints of
+// up to 20 digits take about 84 KB, so a query that repeats the list twice
+// stays under the 256 KiB default max_query_size; the 20,000 default chunk
+// size does not.
+const postHogLiteralIDLimit = 4000
+
 // queryPostHogSeriesIDs runs the SQL from sqlFor over the fingerprints in ids.
-// Small sets go as literal IN lists in chunks. A literal list of more than
-// chunkSize fingerprints can exceed the ClickHouse max_query_size, so larger
-// sets are sent once as an external table that the SQL reads with a subquery.
+// Small sets go as literal IN lists in chunks. A long literal list can exceed
+// the ClickHouse max_query_size, so larger sets are sent once as an external
+// table that the SQL reads with a subquery.
 func queryPostHogSeriesIDs(ctx context.Context, client *ClickHouseClient, chunkSize int, ids []uint64, sqlFor func(batch []uint64, idCondition string) string, handle func(clickHouseRow) error) error {
-	if len(ids) > chunkSize {
+	if len(ids) > min(chunkSize, postHogLiteralIDLimit) {
 		sql := sqlFor(ids, "series_fingerprint IN (SELECT id FROM "+postHogSeriesIDsTable+")")
 		return client.QueryRowsWithExternalUInt64s(ctx, postHogSeriesIDsTable, "id", ids, sql, handle)
 	}
@@ -673,6 +692,13 @@ func postHogLabelNamesSQL(cfg Config, mint, maxt int64, limit int, matchers []*l
 }
 
 func (q *CHQuerier) postHogLabelValues(ctx context.Context, name string, limit int, matchers ...*labels.Matcher) ([]string, error) {
+	return q.postHogLabelValuesCapped(ctx, name, limit, 0, matchers...)
+}
+
+// postHogLabelValuesCapped is postHogLabelValues that skips the virtual
+// histogram lookup when the stored values already number virtualCap (0: never
+// skip).
+func (q *CHQuerier) postHogLabelValuesCapped(ctx context.Context, name string, limit, virtualCap int, matchers ...*labels.Matcher) ([]string, error) {
 	sql, ok := postHogLabelValuesSQL(q.queryable.cfg, name, q.mint, q.maxt, limit, matchers)
 	if !ok {
 		series, err := q.selectPostHogSeries(ctx, q.mint, q.maxt, matchers...)
@@ -690,6 +716,9 @@ func (q *CHQuerier) postHogLabelValues(ctx context.Context, name string, limit i
 	values := make(map[string]struct{})
 	if err := q.addStringRows(ctx, values, sql); err != nil {
 		return nil, err
+	}
+	if virtualCap > 0 && len(values) >= virtualCap {
+		return sortedLimited(values, limit), nil
 	}
 	virtual, err := q.postHogHistogramLabelValues(ctx, name, matchers)
 	if err != nil {

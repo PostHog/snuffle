@@ -12,9 +12,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/prometheus/prometheus/model/labels"
 	promvalue "github.com/prometheus/prometheus/model/value"
+	"github.com/prometheus/prometheus/promql"
 )
 
 var postHogHistogramSuffixes = []string{"_bucket", "_count", "_sum"}
@@ -49,7 +51,9 @@ func postHogExactHistogramMetadataSQL(cfg Config, mint, maxt int64, alias postHo
 		"metric_name IN (" + sqlString(name) + ", " + sqlString(alias.baseName) + ")",
 		"((" + strings.Join(realWhere, " AND ") + ") OR (" + strings.Join(virtualWhere, " AND ") + "))",
 	}
-	return postHogSelectedSeriesWhereSQL(cfg, where, cfg.MaxSeries, nil)
+	// The temporality column marks stored delta counters named like a histogram
+	// component, so counter functions over them read the running total.
+	return postHogSelectedSeriesWhereSQL(cfg, where, cfg.MaxSeries, []string{"aggregation_temporality = 'delta' AS delta"})
 }
 
 func (q *CHQuerier) selectPostHogExactHistogramMetadata(ctx context.Context, mint, maxt int64, alias postHogHistogramAlias, matchers []*labels.Matcher) ([]*seriesMeta, map[uint64]postHogHistogramSource, []uint64, error) {
@@ -68,7 +72,8 @@ func (q *CHQuerier) selectPostHogExactHistogramMetadata(ctx context.Context, min
 		rows++
 		var id uint64
 		var source postHogHistogramSource
-		if err := row.Scan(&id, &source.metricName, &source.serviceName, &source.resource, &source.attributes); err != nil {
+		var delta uint8
+		if err := row.Scan(&id, &source.metricName, &source.serviceName, &source.resource, &source.attributes, &delta); err != nil {
 			return err
 		}
 		if source.metricName == alias.baseName {
@@ -78,7 +83,7 @@ func (q *CHQuerier) selectPostHogExactHistogramMetadata(ctx context.Context, min
 		}
 		labelMap := postHogLabelMap(source.metricName, source.serviceName, source.resource, source.attributes)
 		if matchesAll(labelMap, matchers) {
-			series = append(series, &seriesMeta{id: id, metricName: source.metricName, labelMap: labelMap, labels: labels.FromMap(labelMap)})
+			series = append(series, &seriesMeta{id: id, metricName: source.metricName, labelMap: labelMap, labels: labels.FromMap(labelMap), delta: delta == 1})
 		}
 		return nil
 	})
@@ -106,6 +111,7 @@ func (q *CHQuerier) selectPostHogExactHistogramSeries(ctx context.Context, mint,
 		if err := q.loadPostHogSamples(ctx, series, mint, maxt, latestOnly, matchers); err != nil {
 			return nil, err
 		}
+		setPostHogDeltaTotals(series)
 		series = slices.DeleteFunc(series, func(meta *seriesMeta) bool { return len(meta.samples) == 0 })
 	}
 	virtual, err := q.readPostHogHistogramSamples(ctx, mint, maxt, []postHogHistogramAlias{alias}, matchers, sources, ids, withSamples)
@@ -115,7 +121,7 @@ func (q *CHQuerier) selectPostHogExactHistogramSeries(ctx context.Context, mint,
 	if len(series)+len(virtual) > q.queryable.cfg.MaxSeries {
 		return nil, fmt.Errorf("series limit exceeded (%d); tighten matchers or increase CH_MAX_SERIES", q.queryable.cfg.MaxSeries)
 	}
-	return mergePostHogHistogramSeries(series, virtual, true)
+	return mergePostHogHistogramSeries(series, virtual, metricNameEquals(matchers))
 }
 
 // mergePostHogHistogramSeries joins real component series and virtual
@@ -125,8 +131,8 @@ func (q *CHQuerier) selectPostHogExactHistogramSeries(ctx context.Context, mint,
 // labels. Samples of a shared series merge by timestamp. Where both forms have
 // a sample at one timestamp, the real sample wins, which removes the stale
 // marker the virtual builder writes for a bucket missing from a native row.
-// A delta virtual series holds a running total that starts at the query range,
-// so it cannot merge with a stored series. An exact selector fails on that
+// A delta virtual series carries the running total of its own points, so it
+// cannot merge with a stored series. An exact selector fails on that
 // pair. A broad selector keeps the stored series and drops the delta one.
 func mergePostHogHistogramSeries(real, virtual []*seriesMeta, strict bool) ([]*seriesMeta, error) {
 	if len(real) == 0 {
@@ -195,16 +201,21 @@ func mergeSamplesPreferFirst(preferred, other []samplePoint) []samplePoint {
 	return out
 }
 
+// postHogMaySelectHistogram reports whether the selector can name a virtual
+// histogram series: without a set of metric names, any name can.
 func postHogMaySelectHistogram(matchers []*labels.Matcher) bool {
-	if name := exactMetricName(matchers); name != "" {
+	names, ok := metricNameSet(matchers)
+	if !ok {
+		return true
+	}
+	for _, name := range names {
 		for _, suffix := range postHogHistogramSuffixes {
 			if strings.HasSuffix(name, suffix) && len(name) > len(suffix) {
 				return true
 			}
 		}
-		return false
 	}
-	return true
+	return false
 }
 
 // postHogHistogramSourceExistsSQL finds one stored histogram series that can
@@ -219,10 +230,11 @@ func postHogHistogramSourceExistsSQL(cfg Config, mint, maxt int64, alias postHog
 }
 
 // postHogSelectsHistogram reports whether the selector can return virtual
-// histogram series inside the query window. Without an exact metric name, any
-// virtual name can match. An exact name with a histogram suffix, such as a
-// classic histogram's _bucket series, only does when the team stores a
-// histogram with the base name in the window.
+// histogram series inside the query window. Without a set of metric names, any
+// virtual name can match; a set can when a name has a histogram suffix. An
+// exact name with a histogram suffix, such as a classic histogram's _bucket
+// series, only does when the team stores a histogram with the base name in the
+// window.
 func (s *Server) postHogSelectsHistogram(ctx context.Context, mint, maxt int64, matchers []*labels.Matcher) (bool, error) {
 	if !postHogMaySelectHistogram(matchers) {
 		return false, nil
@@ -253,13 +265,22 @@ func postHogHistogramAliasesSQL(cfg Config, mint, maxt int64, matchers []*labels
 	where := postHogSeriesFilters(cfg, postHogHistogramBaseMatchers(matchers), mint, maxt)
 	where = append(where, "metric_type IN ('histogram', 'exponential_histogram')")
 	where = append(where, "(metric_type != 'exponential_histogram' OR suffix != '_bucket')")
+	var nameConditions []string
 	for _, matcher := range matchers {
 		if matcher.Name != labels.MetricName {
 			continue
 		}
 		if condition, ok := stringColumnMatcherCondition("concat(metric_name, suffix)", matcher); ok {
-			where = append(where, condition)
+			nameConditions = append(nameConditions, condition)
 		}
+	}
+	where = append(where, nameConditions...)
+	// The series table is keyed by metric name: a name regex looks the base
+	// names up in the metric name index first, so the scan reads only their
+	// rows instead of every series of the team.
+	if cfg.MetricNamesTable != "" && len(nameConditions) > 0 {
+		names := append(append([]string{teamFilter(cfg)}, postHogAttributeTimeFilters(mint, maxt)...), nameConditions...)
+		where = append(where, fmt.Sprintf("metric_name IN (SELECT metric_name FROM %s ARRAY JOIN ['_bucket', '_count', '_sum'] AS suffix WHERE %s)", postHogMetricNamesTable(cfg), strings.Join(names, " AND ")))
 	}
 	if name := exactMetricName(matchers); name != "" {
 		for _, suffix := range postHogHistogramSuffixes {
@@ -326,7 +347,7 @@ func postHogHistogramSamplesSQL(cfg Config, mint, maxt int64, ids []uint64, alia
 func postHogHistogramSamplesWhereSQL(cfg Config, mint, maxt int64, idCondition string, aliases []postHogHistogramAlias, matchers []*labels.Matcher) string {
 	where := postHogSampleFilters(cfg, postHogHistogramSampleMatchers(aliases, matchers), mint, maxt)
 	where = append(where, postHogHistogramTypeFilter, idCondition)
-	return fmt.Sprintf("SELECT series_fingerprint AS series_id, toUnixTimestamp64Milli(timestamp) AS ts, value, count, formatRow('RowBinary', histogram_bounds, histogram_counts) AS histogram_arrays, aggregation_temporality FROM %s ORDER BY series_id, timestamp", postHogSampleRowsFrom(cfg, where, true))
+	return fmt.Sprintf("SELECT series_fingerprint AS series_id, toUnixTimestamp64Milli(timestamp) AS ts, value, count, formatRow('RowBinary', histogram_bounds, histogram_counts) AS histogram_arrays, aggregation_temporality, toUInt8(metric_type = 'exponential_histogram') AS exponential FROM %s ORDER BY series_id, timestamp", postHogSampleRowsFrom(cfg, where, true))
 }
 
 // postHogHistogramBoundsSQL reads the distinct bound sets of the selected
@@ -337,7 +358,7 @@ func postHogHistogramBoundsSQL(cfg Config, mint, maxt int64, idCondition string,
 	where := postHogSampleRowFilters(cfg, postHogHistogramSampleMatchers(aliases, matchers), mint, maxt)
 	where = append(where, postHogSampleRowHasPointFilter(mint, maxt))
 	where = append(where, postHogHistogramTypeFilter, idCondition)
-	return fmt.Sprintf("SELECT DISTINCT series_fingerprint AS series_id, toInt64(0) AS ts, toFloat64(0) AS value, toUInt64(0) AS count, formatRow('RowBinary', histogram_bounds, arrayWithConstant(length(histogram_bounds) + 1, toUInt64(0))) AS histogram_arrays, aggregation_temporality FROM %s WHERE %s ORDER BY series_id", postHogSamplesTable(cfg), strings.Join(where, " AND "))
+	return fmt.Sprintf("SELECT DISTINCT series_fingerprint AS series_id, toInt64(0) AS ts, toFloat64(0) AS value, toUInt64(0) AS count, formatRow('RowBinary', histogram_bounds, arrayWithConstant(length(histogram_bounds) + 1, toUInt64(0))) AS histogram_arrays, aggregation_temporality, toUInt8(metric_type = 'exponential_histogram') AS exponential FROM %s WHERE %s ORDER BY series_id", postHogSamplesTable(cfg), strings.Join(where, " AND "))
 }
 
 // postHogHistogramSource is the stored series a virtual histogram series
@@ -361,6 +382,9 @@ type postHogHistogramSample struct {
 	bounds      []float64
 	counts      []uint64
 	temporality string
+	// exponential marks an exponential histogram, whose stored arrays are not
+	// classic bucket layouts, so only _count and _sum read it.
+	exponential bool
 }
 
 type postHogHistogramSeriesBuilder struct {
@@ -373,14 +397,17 @@ type postHogHistogramSeriesBuilder struct {
 	bySource       map[uint64]*postHogHistogramSourceSeries
 	previousBucket map[uint64]map[string]*seriesMeta
 	skipped        map[uint64]struct{}
+	skippedRows    int64
 	temporality    map[string]string
 	samples        int
 }
 
 // invalidPostHogHistogramError reports a stored histogram sample that cannot
-// become Prometheus series. Limit errors are not of this type.
+// become Prometheus series. Limit errors are not of this type. row marks a
+// malformed bucket layout in one stored row.
 type invalidPostHogHistogramError struct {
 	message string
+	row     bool
 }
 
 func (err invalidPostHogHistogramError) Error() string {
@@ -389,6 +416,19 @@ func (err invalidPostHogHistogramError) Error() string {
 
 func invalidPostHogHistogram(format string, args ...any) error {
 	return invalidPostHogHistogramError{message: fmt.Sprintf(format, args...)}
+}
+
+func malformedPostHogHistogramRow(format string, args ...any) error {
+	return invalidPostHogHistogramError{message: fmt.Sprintf(format, args...), row: true}
+}
+
+type skippedHistogramRowsKey struct{}
+
+// withSkippedHistogramRows returns a context in which histogram reads count
+// the malformed rows they skip.
+func withSkippedHistogramRows(ctx context.Context) (context.Context, *atomic.Int64) {
+	skipped := &atomic.Int64{}
+	return context.WithValue(ctx, skippedHistogramRowsKey{}, skipped), skipped
 }
 
 type postHogHistogramSeriesKey struct {
@@ -406,36 +446,66 @@ type postHogHistogramSourceSeries struct {
 
 // newPostHogHistogramSeriesBuilder builds virtual series from stored
 // histogram samples. A selector that names the metric exactly is strict: an
-// invalid sample fails the query. A broader selector reaches every histogram
+// invalid series fails the query. A broader selector reaches every histogram
 // of the team, so one invalid histogram must not fail it; the builder skips
-// that source and logs it once.
+// that source and logs it once. A row whose bucket counts do not fit its
+// bounds never fails the query: the builder skips and counts it. The samples
+// table keeps one bound list per series and hour, so the rows of the other
+// layout in the hour of a bucket layout change read this way.
 func newPostHogHistogramSeriesBuilder(cfg Config, matchers []*labels.Matcher, withSamples bool) *postHogHistogramSeriesBuilder {
-	return &postHogHistogramSeriesBuilder{cfg: cfg, matchers: matchers, withSamples: withSamples, strict: exactMetricName(matchers) != "", byLabels: make(map[string]*seriesMeta), bySource: make(map[uint64]*postHogHistogramSourceSeries), previousBucket: make(map[uint64]map[string]*seriesMeta), skipped: make(map[uint64]struct{}), temporality: make(map[string]string)}
+	return &postHogHistogramSeriesBuilder{cfg: cfg, matchers: matchers, withSamples: withSamples, strict: metricNameEquals(matchers), byLabels: make(map[string]*seriesMeta), bySource: make(map[uint64]*postHogHistogramSourceSeries), previousBucket: make(map[uint64]map[string]*seriesMeta), skipped: make(map[uint64]struct{}), temporality: make(map[string]string)}
+}
+
+// checkPostHogHistogramRow rejects a row whose bucket counts do not fit its
+// bounds. The _bucket, _count and _sum reads all apply it, so the three agree
+// on which rows exist.
+func checkPostHogHistogramRow(sample postHogHistogramSample) error {
+	if len(sample.counts) != len(sample.bounds)+1 {
+		return malformedPostHogHistogramRow("histogram %q has %d bounds but %d bucket counts", sample.metricName, len(sample.bounds), len(sample.counts))
+	}
+	var cumulative uint64
+	for index, count := range sample.counts {
+		if count > math.MaxUint64-cumulative {
+			return malformedPostHogHistogramRow("histogram %q bucket count overflows uint64", sample.metricName)
+		}
+		cumulative += count
+		if index < len(sample.bounds) {
+			upper := sample.bounds[index]
+			if math.IsNaN(upper) || math.IsInf(upper, 0) || (index > 0 && upper <= sample.bounds[index-1]) {
+				return malformedPostHogHistogramRow("histogram %q bounds must be finite and strictly increasing", sample.metricName)
+			}
+		}
+	}
+	if cumulative != sample.count {
+		return malformedPostHogHistogramRow("histogram %q bucket counts do not match its observation count", sample.metricName)
+	}
+	return nil
+}
+
+// checkPostHogCountSumRow is the layout check for the _count and _sum reads.
+// A histogram stored without buckets has empty bounds and counts, which OTLP
+// allows, and an exponential histogram has no classic bucket layout, so those
+// rows stay readable. The _bucket read still rejects both.
+func checkPostHogCountSumRow(sample postHogHistogramSample) error {
+	if sample.exponential || (len(sample.bounds) == 0 && len(sample.counts) == 0) {
+		return nil
+	}
+	return checkPostHogHistogramRow(sample)
 }
 
 func postHogHistogramBuckets(sample postHogHistogramSample) (map[string]float64, error) {
-	if len(sample.counts) != len(sample.bounds)+1 {
-		return nil, invalidPostHogHistogram("histogram %q has %d bounds but %d bucket counts", sample.metricName, len(sample.bounds), len(sample.counts))
+	if err := checkPostHogHistogramRow(sample); err != nil {
+		return nil, err
 	}
 	buckets := make(map[string]float64, len(sample.counts))
 	var cumulative uint64
 	for index, count := range sample.counts {
-		if count > math.MaxUint64-cumulative {
-			return nil, invalidPostHogHistogram("histogram %q bucket count overflows uint64", sample.metricName)
-		}
 		cumulative += count
 		bound := "+Inf"
 		if index < len(sample.bounds) {
-			upper := sample.bounds[index]
-			if math.IsNaN(upper) || math.IsInf(upper, 0) || (index > 0 && upper <= sample.bounds[index-1]) {
-				return nil, invalidPostHogHistogram("histogram %q bounds must be finite and strictly increasing", sample.metricName)
-			}
-			bound = strconv.FormatFloat(upper, 'g', -1, 64)
+			bound = strconv.FormatFloat(sample.bounds[index], 'g', -1, 64)
 		}
 		buckets[bound] = float64(cumulative)
-	}
-	if cumulative != sample.count {
-		return nil, invalidPostHogHistogram("histogram %q bucket counts do not match its observation count", sample.metricName)
 	}
 	return buckets, nil
 }
@@ -443,12 +513,15 @@ func postHogHistogramBuckets(sample postHogHistogramSample) (map[string]float64,
 func (builder *postHogHistogramSeriesBuilder) add(sample postHogHistogramSample, suffixes []string) error {
 	err := builder.addSample(sample, suffixes)
 	var invalid invalidPostHogHistogramError
-	if err == nil || builder.strict || !errors.As(err, &invalid) {
+	if err == nil || !errors.As(err, &invalid) || (builder.strict && !invalid.row) {
 		return err
+	}
+	if invalid.row {
+		builder.skippedRows++
 	}
 	if _, seen := builder.skipped[sample.id]; !seen {
 		builder.skipped[sample.id] = struct{}{}
-		slog.Warn("skipping invalid histogram series", "metric", sample.metricName, "service_name", sample.serviceName, "error", err)
+		slog.Warn("skipping invalid histogram data", "metric", sample.metricName, "service_name", sample.serviceName, "error", err)
 	}
 	return nil
 }
@@ -480,10 +553,24 @@ func (builder *postHogHistogramSeriesBuilder) addSample(sample postHogHistogramS
 	// The stale row of a classic histogram ends every component series. Its
 	// _sum is already StaleNaN.
 	stale := isPostHogStaleHistogram(sample)
+	// rowErr is a row the _bucket read rejects, such as an exponential
+	// histogram. The row's _count and _sum can still be read, so the other
+	// suffixes go on and the row counts as skipped once.
+	var rowErr error
 	for _, suffix := range suffixes {
 		switch suffix {
 		case "_bucket":
+			// A histogram stored without buckets (OTLP allows it) has no
+			// _bucket series; its _count and _sum are still read.
+			if len(sample.bounds) == 0 && len(sample.counts) == 0 {
+				continue
+			}
 			buckets, err := postHogHistogramBuckets(sample)
+			var invalid invalidPostHogHistogramError
+			if errors.As(err, &invalid) && invalid.row {
+				rowErr = err
+				continue
+			}
 			if err != nil {
 				return err
 			}
@@ -511,6 +598,9 @@ func (builder *postHogHistogramSeriesBuilder) addSample(sample postHogHistogramS
 				builder.previousBucket[sample.id] = current
 			}
 		case "_count":
+			if err := checkPostHogCountSumRow(sample); err != nil {
+				return err
+			}
 			count := float64(sample.count)
 			if stale {
 				count = math.Float64frombits(promvalue.StaleNaN)
@@ -519,12 +609,15 @@ func (builder *postHogHistogramSeriesBuilder) addSample(sample postHogHistogramS
 				return err
 			}
 		case "_sum":
+			if err := checkPostHogCountSumRow(sample); err != nil {
+				return err
+			}
 			if _, err := builder.addPoint(source, sample, postHogHistogramSeriesKey{suffix: suffix}, sample.sum); err != nil {
 				return err
 			}
 		}
 	}
-	return nil
+	return rowErr
 }
 
 func (builder *postHogHistogramSeriesBuilder) addPoint(source *postHogHistogramSourceSeries, sample postHogHistogramSample, seriesKey postHogHistogramSeriesKey, value float64) (*seriesMeta, error) {
@@ -610,29 +703,28 @@ func postHogMixedTemporality(metricName string) error {
 	return invalidPostHogHistogram("histogram %q mixes delta and cumulative aggregation temporality in one series", metricName)
 }
 
-// finish sorts the samples of each series by time. A series built from delta
-// points becomes a running total. rate and increase read window sums from
-// it. irate and idelta read it as a cumulative counter.
+// finish sorts the samples of each series by time. A delta series keeps its
+// points as sent, and its running total in deltaTotals: rate and increase read
+// window sums from the total, and irate and idelta read it as a cumulative
+// counter.
 func (builder *postHogHistogramSeriesBuilder) finish() []*seriesMeta {
 	for _, meta := range builder.series {
 		sortSamples(meta.samples)
 		if meta.delta {
-			meta.samples = accumulatePostHogDeltaSamples(meta.samples)
-			meta.deltaTotals = finitePostHogDeltaTotals(meta.samples)
+			meta.samples = mergePostHogDeltaSamples(meta.samples)
+			meta.deltaTotals = postHogDeltaTotals(meta.samples)
 		}
 	}
 	return builder.series
 }
 
-// accumulatePostHogDeltaSamples turns time-sorted delta points into a running
-// total that starts at the first point. It sums points that share a
+// mergePostHogDeltaSamples sums time-sorted delta points that share a
 // timestamp, such as points from several clients, into one point. A NaN or
-// infinite point does not change the total. When no finite point shares its
+// infinite point is dropped from the sum. When no finite point shares its
 // timestamp, it is returned as is. A stale marker stays only when no other
-// point shares its timestamp. The total does not reset after a stale marker.
-func accumulatePostHogDeltaSamples(samples []samplePoint) []samplePoint {
+// point shares its timestamp.
+func mergePostHogDeltaSamples(samples []samplePoint) []samplePoint {
 	out := samples[:0]
-	var total float64
 	for index := 0; index < len(samples); {
 		timestamp := samples[index].t
 		var sum float64
@@ -650,21 +742,26 @@ func accumulatePostHogDeltaSamples(samples []samplePoint) []samplePoint {
 			}
 		}
 		if finite {
-			total += sum
-			value = total
+			value = sum
 		}
 		out = append(out, samplePoint{t: timestamp, v: value})
 	}
 	return out
 }
 
-// finitePostHogDeltaTotals returns the finite points of a running total.
-func finitePostHogDeltaTotals(totals []samplePoint) []samplePoint {
-	notFinite := func(point samplePoint) bool { return !isFiniteSampleValue(point.v) }
-	if !slices.ContainsFunc(totals, notFinite) {
-		return totals
+// postHogDeltaTotals returns the running total of the finite points of a
+// time-sorted delta series, starting at its first point. The total does not
+// reset after a stale marker.
+func postHogDeltaTotals(samples []samplePoint) []samplePoint {
+	totals := make([]samplePoint, 0, len(samples))
+	var total float64
+	for _, point := range samples {
+		if isFiniteSampleValue(point.v) {
+			total += point.v
+			totals = append(totals, samplePoint{t: point.t, v: total})
+		}
 	}
-	return slices.DeleteFunc(slices.Clone(totals), notFinite)
+	return totals
 }
 
 // deltaWindowSum returns the sum of the delta points of a delta series in the
@@ -683,6 +780,39 @@ func (meta *seriesMeta) deltaWindowSum(start, end int64) (float64, bool) {
 		sum -= totals[first-1].v
 	}
 	return sum, true
+}
+
+// deltaLastValue returns the value of the last finite point of a delta series
+// in the window (start, end]. Points that share its timestamp add up, as the
+// histogram builder merges them. It reports false when no finite point is in
+// the window.
+func (meta *seriesMeta) deltaLastValue(start, end int64) (float64, bool) {
+	totals := meta.deltaTotals
+	last := sort.Search(len(totals), func(i int) bool { return totals[i].t > end }) - 1
+	if last < 0 || totals[last].t <= start {
+		return 0, false
+	}
+	first := sort.Search(len(totals), func(i int) bool { return totals[i].t >= totals[last].t })
+	value := totals[last].v
+	if first > 0 {
+		value -= totals[first-1].v
+	}
+	return value, true
+}
+
+// deltaTotalPoints returns the running total of a delta series at its last two
+// finite points in [start, end], which is all irate reads. Copying the whole
+// window on every step would cost memory in proportion to window times steps.
+func (meta *seriesMeta) deltaTotalPoints(start, end int64) []promql.FPoint {
+	totals := meta.deltaTotals
+	first := sort.Search(len(totals), func(i int) bool { return totals[i].t >= start })
+	last := sort.Search(len(totals), func(i int) bool { return totals[i].t > end })
+	first = max(first, last-2)
+	points := make([]promql.FPoint, 0, max(last-first, 0))
+	for _, total := range totals[first:max(last, first)] {
+		points = append(points, promql.FPoint{T: total.t, F: total.v})
+	}
+	return points
 }
 
 func isFiniteSampleValue(value float64) bool {
@@ -796,16 +926,14 @@ func (q *CHQuerier) readPostHogHistogramSamples(ctx context.Context, mint, maxt 
 	if err != nil {
 		return nil, err
 	}
-	series := builder.finish()
-	for _, meta := range series {
-		if meta.delta && withSamples {
-			// The running total starts at the first point that this request reads,
-			// so a step has another value in a request with another start.
-			markRangeDependent(ctx)
-			break
-		}
+	// Discovery reads bounds without counts, so only reads with samples count.
+	if skipped, ok := ctx.Value(skippedHistogramRowsKey{}).(*atomic.Int64); ok && withSamples {
+		skipped.Add(builder.skippedRows)
 	}
-	return series, nil
+	// Delta points read back as sent, and counter functions read differences
+	// of their running total, so no step depends on the request start and the
+	// range cache can serve delta histograms.
+	return builder.finish(), nil
 }
 
 func (q *CHQuerier) appendPostHogHistogramSeries(ctx context.Context, series []*seriesMeta, mint, maxt int64, matchers []*labels.Matcher, withSamples bool) ([]*seriesMeta, error) {
