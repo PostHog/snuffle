@@ -116,7 +116,7 @@ func TestPostHogRangeRollupSQLCombinesPointArrays(t *testing.T) {
 			"time_bucket >= toStartOfHour(fromUnixTimestamp64Milli(" + strconv.FormatInt(start-call.matrix, 10) + ", 'UTC'))",
 			"arraySort(x -> x.1, groupArrayArray(pts_part)) AS pts",
 			"GROUP BY series_id HAVING notEmpty(pts)",
-			"ARRAY JOIN range(step_lo, step_hi) AS idx",
+			"ARRAY JOIN r AS step_value, arrayEnumerate(r) AS idx WHERE isNotNull(step_value)",
 			postHogTimeRangeHint(start-call.matrix, start+3_600_000),
 		}
 		notWants := []string{"groupArray((ts, v))", "timestamp >=", " ARRAY JOIN timestamp_arr"}
