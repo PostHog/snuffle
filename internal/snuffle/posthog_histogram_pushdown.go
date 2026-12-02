@@ -175,16 +175,28 @@ func (s *Server) planHistogramPushdown(ctx context.Context, query string, times 
 	// budget is the number of points the candidates may materialize between
 	// them; every series holds one point per evaluation time.
 	budget := s.cfg.MaxSamples
+	// Identical calls (a group_left join holds its one side twice) share one
+	// pushdown, so they cost one query and one budget charge.
+	pushedNames := make(map[string]string, len(candidates))
 	for index, candidate := range candidates {
-		name := histogramPushdownPrefix + strconv.Itoa(index) + candidate.alias.suffix
-		metas, ok, err := s.histogramPushdownSeries(ctx, candidate, times, name, &budget)
-		if err != nil {
-			return "", nil, false, err
+		key := candidate.call.String()
+		name, seen := pushedNames[key]
+		if !seen {
+			name = histogramPushdownPrefix + strconv.Itoa(index) + candidate.alias.suffix
+			metas, ok, err := s.histogramPushdownSeries(ctx, candidate, times, name, &budget)
+			if err != nil {
+				return "", nil, false, err
+			}
+			if !ok {
+				name = ""
+			} else {
+				series[name] = metas
+			}
+			pushedNames[key] = name
 		}
-		if !ok {
+		if name == "" {
 			continue
 		}
-		series[name] = metas
 		replacements[candidate.call] = &parser.VectorSelector{
 			Name:          name,
 			LabelMatchers: []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, name)},

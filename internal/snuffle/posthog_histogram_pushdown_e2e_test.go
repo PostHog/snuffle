@@ -145,6 +145,21 @@ func TestPostHogHistogramPushdownMatchesEngine(test *testing.T) {
 				test.Fatalf("%s: pushed=%v error=%v (prepared %s)", expression, pushed, err, prepared.query)
 			}
 		}
+		// The same call twice (a group_left join holds its one side twice) is
+		// pushed down once, so it is read and charged to the budget once.
+		twice := `sum(increase(` + metric + `_count[1h])) / sum(increase(` + metric + `_count[1h]))`
+		prepared, err := prepareMetricsQLQuery(twice, 5*time.Minute, teamCfg.LookbackDelta, time.UnixMilli(end-time.Hour.Milliseconds()), time.UnixMilli(end))
+		if err != nil {
+			test.Fatal(err)
+		}
+		times := []int64{end - time.Hour.Milliseconds(), end - 30*time.Minute.Milliseconds(), end}
+		_, queryable, pushed, err := server.planHistogramPushdown(ctx, prepared.query, times)
+		if err != nil || !pushed {
+			test.Fatalf("%s: pushed=%v error=%v", twice, pushed, err)
+		}
+		if n := len(queryable.(*histogramPushdownQueryable).series); n != 1 {
+			test.Fatalf("%s: %d pushdowns, want 1", twice, n)
+		}
 		for _, expression := range []string{
 			`sum(increase(` + cumulative + `_count[1h]))`,
 			`sum by (__name__) (increase(` + metric + `_count[1h]))`,
