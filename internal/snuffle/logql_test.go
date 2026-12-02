@@ -513,6 +513,65 @@ func TestLogQLLongLabelFilterChainIsFlat(t *testing.T) {
 	}
 }
 
+func TestLogQLSQLOuterAggregationPlans(t *testing.T) {
+	cfg := Config{LogSchemaLayout: string(logSchemaLayoutPostHog)}
+	for query, want := range map[string][]string{
+		`count(sum by (mcp_session_id) (count_over_time({service_name="x"} | mcp_session_id!="" [1h])))`: {},
+		`sum without (b) (sum by (a, b) (count_over_time({service_name="x"} [1h])))`:                     {"a"},
+		`max by (a, c) (sum by (a, b) (rate({service_name="x"} [1h]))) > 1`:                              {"a"},
+		`avg(count by (a) (sum by (a, b) (count_over_time({service_name="x"} [1h]))))`:                   {},
+	} {
+		expr, err := parseLogQL(query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, ok := buildLogQLMetricSQLPlan(cfg, expr)
+		if !ok {
+			t.Fatalf("%s was not pushed to SQL", query)
+		}
+		if got := plan.resultLabels(); strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Errorf("%s labels = %v, want %v", query, got, want)
+		}
+	}
+	for _, query := range []string{
+		// topk would run before the outer aggregation in SQL
+		`topk(3, count by (a) (sum by (a, b) (count_over_time({service_name="x"} [1h]))))`,
+		// the inner pipeline has no SQL form
+		`count(sum by (a) (count_over_time({service_name="x"} | line_format "{{.a}}" [1h])))`,
+		// avg per stream, then sum by pod: SQL would average across a pod's streams
+		`max(sum by (pod) (avg_over_time({service_name="x"} | json | unwrap latency [5m])))`,
+		`sum by (pod) (avg_over_time({service_name="x"} | json | unwrap latency [5m]))`,
+	} {
+		expr, err := parseLogQL(query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := buildLogQLMetricSQLPlan(cfg, expr); ok {
+			t.Errorf("%s was pushed to SQL", query)
+		}
+	}
+}
+
+func TestLogQLSQLSumOverMatchingInnerGrouping(t *testing.T) {
+	cfg := Config{LogSchemaLayout: string(logSchemaLayoutPostHog)}
+	// the inner by (pod) leaves one series per pod, so the outer sum by (pod)
+	// is the identity and SQL's per-group average matches Loki
+	expr, err := parseLogQL(`sum by (pod) (avg_over_time({service_name="x"} | json | unwrap latency [5m]) by (pod))`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := buildLogQLMetricSQLPlan(cfg, expr); !ok {
+		t.Fatal("sum by over avg_over_time with the same inner grouping was not pushed to SQL")
+	}
+}
+
+func TestLogQLPostHogEventNameLabel(t *testing.T) {
+	cfg := Config{LogSchemaLayout: string(logSchemaLayoutPostHog)}
+	if got := logQLStreamLabelValueExpr(cfg, "event_name"); !strings.HasPrefix(got, "if(event_name != '', event_name, ") {
+		t.Fatalf("event_name label reads %s, want the event_name column first", got)
+	}
+}
+
 func TestLogQLSQLGroupedLabelFilters(t *testing.T) {
 	cfg := Config{LogSchemaLayout: string(logSchemaLayoutPostHog)}
 	expr, err := parseLogQL(`sum(count_over_time({k8s.namespace.name="ns"} | a="1" and (b="2" or c="3") [5m]))`)
@@ -622,7 +681,7 @@ func TestLogQLSelectSQLUsesLogsSchema(t *testing.T) {
 		"match(severity_text, '^(?:error|warn)$')",
 		"trace_id != 'abc'",
 		"position(body, 'failed') > 0",
-		"ORDER BY ts_ns DESC, observed_ns DESC LIMIT 50",
+		"ORDER BY timestamp DESC, observed_timestamp DESC LIMIT 50 SETTINGS query_plan_max_limit_for_top_k_optimization = 10000",
 	} {
 		if !strings.Contains(sql, want) {
 			t.Fatalf("SQL %q does not contain %q", sql, want)
@@ -745,7 +804,7 @@ func TestLogQLSelectSQLUsesSnuffleLogsSchema(t *testing.T) {
 		"stream_severity_text != ''",
 		"mapContains(labels, 'trace_id')",
 		"position(body, 'failed') > 0",
-		"ORDER BY ts_ns DESC, observed_ns DESC LIMIT 50",
+		"ORDER BY timestamp DESC, observed_ns DESC LIMIT 50 SETTINGS query_plan_max_limit_for_top_k_optimization = 10000",
 	} {
 		if !strings.Contains(sql, want) {
 			t.Fatalf("SQL %q does not contain %q", sql, want)
@@ -1616,5 +1675,55 @@ func TestLogQLWindowFanoutSQLCapsRepeatsAtPointCount(t *testing.T) {
 	sql = logQLWindowFanoutSQL("(SELECT 1)", 5, 0, int64(time.Hour), time.Minute)
 	if !strings.Contains(sql, "range(toUInt64(5))") {
 		t.Fatalf("fanout = %s, want window/step when under the point count", sql)
+	}
+}
+
+func TestLogQLSQLPlanForSumOverRangeAggregations(t *testing.T) {
+	tests := []struct {
+		query      string
+		wantPlan   bool
+		wantOuters int
+		wantTopK   bool
+	}{
+		// distributive, outer labels within the range grouping: one pass
+		{`sum by (pod) (sum_over_time({app="x"} | json | unwrap v [5m]) by (pod))`, true, 0, false},
+		{`sum(count_over_time({app="x"} [5m]) by (pod))`, true, 0, false},
+		{`topk(2, sum by (pod) (sum_over_time({app="x"} | json | unwrap v [5m]) by (pod)))`, true, 0, true},
+		// outer labels outside the range grouping: per-series stage first
+		{`sum by (x) (sum_over_time({app="x"} | json | unwrap v [5m]) by (pod))`, true, 1, false},
+		// non-distributive and grouped: per-series stage first
+		{`sum(avg_over_time({app="x"} | json | unwrap v [5m]) by (pod))`, true, 1, false},
+		// non-distributive and ungrouped: the engine evaluates it per stream
+		{`sum by (pod) (avg_over_time({app="x"} | json | unwrap v [5m]))`, false, 0, false},
+		{`sum(max_over_time({app="x"} | json | unwrap v [5m]))`, false, 0, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			expr, err := parseLogQL(tt.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, ok := buildLogQLMetricSQLPlan(Config{}, expr)
+			if ok != tt.wantPlan {
+				t.Fatalf("plan ok = %v, want %v", ok, tt.wantPlan)
+			}
+			if !ok {
+				return
+			}
+			if len(plan.outer) != tt.wantOuters || plan.hasTopK != tt.wantTopK {
+				t.Fatalf("outer stages = %d, topk = %v; want %d, %v", len(plan.outer), plan.hasTopK, tt.wantOuters, tt.wantTopK)
+			}
+		})
+	}
+}
+
+func TestLogQLRawOrderLimitOmitsTopKSettingWhenDisabled(t *testing.T) {
+	on := logQLRawOrderLimitSQL(Config{}, "observed_ns", "DESC", 50)
+	if want := "ORDER BY timestamp DESC, observed_ns DESC LIMIT 50 SETTINGS query_plan_max_limit_for_top_k_optimization = 10000"; on != want {
+		t.Fatalf("got %q, want %q", on, want)
+	}
+	off := logQLRawOrderLimitSQL(Config{LogQueryNoTopKSetting: true}, "observed_ns", "DESC", 50)
+	if want := "ORDER BY timestamp DESC, observed_ns DESC LIMIT 50"; off != want {
+		t.Fatalf("got %q, want %q", off, want)
 	}
 }

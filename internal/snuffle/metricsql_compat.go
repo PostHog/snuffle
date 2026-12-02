@@ -27,17 +27,21 @@ const metricsQLCarrierPrefix = metricsQLInternalPrefix + "fn:"
 // The engine keeps metric names only for last_over_time and first_over_time.
 const metricsQLDefaultRollupName = "last_over_time"
 
+const metricsQLTlastOverTimeName = metricsQLInternalPrefix + "tlast_over_time"
+
 var metricsQLCounterFunctions = []string{"increase", "rate", "delta", "irate", "idelta"}
 
 // metricsQLPureCounterFunctions are counter functions that only the engine
 // evaluates. increase_pure is increase where a new counter starts from 0.
-var metricsQLPureCounterFunctions = map[string]string{"increase_pure": "increase"}
+// increase_prometheus is increase from the first sample in the window, as
+// Prometheus computes it without extrapolation.
+var metricsQLPureCounterFunctions = map[string]string{"increase_pure": "increase", "increase_prometheus": "increase"}
 
 // metricsQLDeltaWindowFunctions return the sum of the points in the window for
 // a delta histogram series. rate divides that sum by the window. The running
 // total of a delta series starts at the query range. The MetricsQL baseline
 // rules therefore miscount a series with no point shortly before the window.
-var metricsQLDeltaWindowFunctions = map[string]bool{"increase": true, "increase_pure": true, "delta": true, "rate": true}
+var metricsQLDeltaWindowFunctions = map[string]bool{"increase": true, "increase_pure": true, "increase_prometheus": true, "delta": true, "rate": true}
 
 // deltaSeriesOf returns the delta histogram series that the selector read with
 // these labels. It returns nil for a subquery, which has no storage series set.
@@ -60,7 +64,8 @@ func init() {
 	rollupArgTypes := []parser.ValueType{parser.ValueTypeMatrix, parser.ValueTypeScalar, parser.ValueTypeScalar, parser.ValueTypeScalar, parser.ValueTypeScalar}
 	for _, name := range metricsQLCounterFunctions {
 		internalName := metricsQLInternalPrefix + name
-		parser.Functions[internalName] = &parser.Function{Name: internalName, ArgTypes: rollupArgTypes, ReturnType: parser.ValueTypeVector}
+		// metricsQLWithNextSample adds an optional sixth argument.
+		parser.Functions[internalName] = &parser.Function{Name: internalName, ArgTypes: append(slices.Clone(rollupArgTypes), parser.ValueTypeScalar), Variadic: 1, ReturnType: parser.ValueTypeVector}
 		promql.FunctionCalls[internalName] = metricsQLRollup(name, promql.FunctionCalls[name])
 	}
 	for name, histogramName := range metricsQLPureCounterFunctions {
@@ -68,6 +73,11 @@ func init() {
 		parser.Functions[internalName] = &parser.Function{Name: internalName, ArgTypes: rollupArgTypes, ReturnType: parser.ValueTypeVector}
 		promql.FunctionCalls[internalName] = metricsQLRollup(name, promql.FunctionCalls[histogramName])
 	}
+	// tlast_over_time is ts_of_last_over_time, which Prometheus marks experimental.
+	tlast := *parser.Functions["ts_of_last_over_time"]
+	tlast.Name, tlast.Experimental = metricsQLTlastOverTimeName, false
+	parser.Functions[tlast.Name] = &tlast
+	promql.FunctionCalls[tlast.Name] = promql.FunctionCalls["ts_of_last_over_time"]
 	runningSum := metricsQLInternalPrefix + "running_sum"
 	parser.Functions[runningSum] = &parser.Function{Name: runningSum, ArgTypes: []parser.ValueType{parser.ValueTypeMatrix, parser.ValueTypeScalar}, ReturnType: parser.ValueTypeVector}
 	promql.FunctionCalls[runningSum] = func(v []promql.Vector, m promql.Matrix, _ parser.Expressions, enh *promql.EvalNodeHelper) (promql.Vector, annotations.Annotations) {
@@ -108,12 +118,26 @@ type metricsQLQuery struct {
 	query string
 	// runningSum applies a running sum to the range result.
 	runningSum bool
+	// rangeOps transform the result of query over the whole range, innermost
+	// first, after runningSum and the range cache.
+	rangeOps []metricsQLRangeOp
+	// defaultQuery is the right side of an outermost `query default right`,
+	// in MetricsQL, and defaultRight its preparation. It fills the gaps of
+	// the result before the range ops.
+	defaultQuery string
+	defaultRight *metricsQLQuery
 }
 
 // prepareMetricsQLQuery expands MetricsQL syntax before either execution path.
 // Counter functions use separate names so Prometheus SQL optimizations cannot
 // replace their calculations with extrapolated PromQL results.
 func prepareMetricsQLQuery(query string, step, lookback time.Duration, start, end time.Time) (metricsQLQuery, error) {
+	return prepareMetricsQLQueryDepth(query, step, lookback, start, end, 0)
+}
+
+// prepareMetricsQLQueryDepth prepares query, the right side of depth nested
+// default operators.
+func prepareMetricsQLQueryDepth(query string, step, lookback time.Duration, start, end time.Time, depth int) (metricsQLQuery, error) {
 	expr, err := metricsql.Parse(carryUnsupportedFunctions(query))
 	if err != nil {
 		return metricsQLQuery{}, err
@@ -130,6 +154,38 @@ func prepareMetricsQLQuery(query string, step, lookback time.Duration, start, en
 	restoreCarriedFunctions(expr)
 
 	var prepared metricsQLQuery
+	for {
+		op, inner, err := prepareRangeTopK(expr)
+		if err != nil {
+			return metricsQLQuery{}, err
+		}
+		if op == nil {
+			break
+		}
+		if len(prepared.rangeOps) >= maxRangeOps {
+			return metricsQLQuery{}, fmt.Errorf("topk_* and bottomk_* calls nest at most %d deep", maxRangeOps)
+		}
+		prepared.rangeOps = append([]metricsQLRangeOp{op}, prepared.rangeOps...)
+		// Like the argument of any aggregate, a range selector or subquery
+		// reads its last sample.
+		expr = metricsQLImplicitRollup(inner)
+	}
+	if be, ok := expr.(*metricsql.BinaryOpExpr); ok && strings.EqualFold(be.Op, "default") {
+		if be.GroupModifier.Op != "" || be.JoinModifier.Op != "" {
+			return metricsQLQuery{}, fmt.Errorf("default does not support on, ignoring, group_left or group_right")
+		}
+		// Each level parses the rest of the query again, so bound the nesting.
+		if depth >= maxRangeOps {
+			return metricsQLQuery{}, fmt.Errorf("default operators nest at most %d deep", maxRangeOps)
+		}
+		prepared.defaultQuery = string(be.Right.AppendString(nil))
+		right, err := prepareMetricsQLQueryDepth(prepared.defaultQuery, step, lookback, start, end, depth+1)
+		if err != nil {
+			return metricsQLQuery{}, err
+		}
+		prepared.defaultRight = &right
+		expr = be.Left
+	}
 	if fe, ok := expr.(*metricsql.FuncExpr); ok && fe.Name == "running_sum" {
 		if len(fe.Args) != 1 || fe.KeepMetricNames {
 			return metricsQLQuery{}, fmt.Errorf("running_sum requires one series argument; keep_metric_names is not supported")
@@ -376,6 +432,9 @@ func (r metricsQLRewriter) rewrite(expr *metricsql.Expr, step time.Duration, ins
 		}
 		return r.rewriteFunc(e, step, instant)
 	case *metricsql.AggrFuncExpr:
+		if isRangeTopK(e.Name) {
+			return fmt.Errorf("%s is supported only as the outermost function of a query", e.Name)
+		}
 		if e.Name == "quantiles" {
 			replacement, err := r.rewriteQuantiles(e, step, instant)
 			if err != nil {
@@ -394,6 +453,9 @@ func (r metricsQLRewriter) rewrite(expr *metricsql.Expr, step time.Duration, ins
 		}
 		return r.rewriteArgs(e.Args, step, instant)
 	case *metricsql.BinaryOpExpr:
+		if strings.EqualFold(e.Op, "default") {
+			return fmt.Errorf("default is supported only as the outermost operator of a query or of the argument of topk_* and bottomk_*")
+		}
 		if strings.EqualFold(e.Op, "or") {
 			// MetricsQL reads a number in `x or 0` as a series without
 			// labels. Prometheus only accepts set operators between vectors.
@@ -438,6 +500,9 @@ func (r metricsQLRewriter) rewriteFunc(e *metricsql.FuncExpr, step time.Duration
 	}
 	if e.Name == "histogram_quantiles" {
 		return r.rewriteHistogramQuantiles(e, step, instant)
+	}
+	if e.Name == "histogram_share" {
+		return r.rewriteHistogramShare(e, step, instant)
 	}
 	if renamed, err := rewriteLabelFunction(e); renamed || err != nil {
 		if err != nil {
@@ -504,18 +569,31 @@ func (r metricsQLRewriter) rewriteFunc(e *metricsql.FuncExpr, step time.Duration
 		return err
 	}
 	if !counter {
+		if e.Name == "tlast_over_time" {
+			e.Name = metricsQLTlastOverTimeName
+		}
 		return nil
 	}
 	if len(e.Args) != 1 || e.KeepMetricNames {
 		return fmt.Errorf("%s requires one series argument; keep_metric_names is not supported", e.Name)
 	}
-	if window > time.Duration(math.MaxInt64)-r.lookback {
+	if window > time.Duration(math.MaxInt64)-2*r.lookback {
 		return fmt.Errorf("the query window is too large")
 	}
+	_, raw := roll.Expr.(*metricsql.MetricExpr)
 	switch {
 	case e.Name == "default_rollup" && instant && implicit:
 		// A bare selector in an instant query reads only the lookback window.
 		roll.Window = metricsQLDuration(r.lookback)
+	case e.Name == "default_rollup" && implicit && raw:
+		// A bare selector in a range query keeps its last sample for the
+		// sample interval, up to the lookback. A series written about once
+		// per lookback has a single sample in step + lookback at most steps,
+		// so the interval fell back to the step (ENG-029). Over two lookbacks
+		// it has two samples whenever its last sample is within the lookback.
+		// A lone sample still falls back to the step, as in VictoriaMetrics,
+		// so a stopped series ends as it does there.
+		roll.Window = metricsQLDuration(defaultRollupHistory(window, r.lookback))
 	default:
 		// Fetch history before the window for the previous sample and
 		// the sample interval. Explicit windows keep their original size.
@@ -593,6 +671,12 @@ func (r metricsQLRewriter) resolveRollupDurations(e *metricsql.RollupExpr, step 
 	return childStep, nil
 }
 
+// defaultRollupHistory is the matrix range of a bare selector in a range
+// query: the step and two lookbacks.
+func defaultRollupHistory(step, lookback time.Duration) time.Duration {
+	return step + 2*lookback
+}
+
 func metricsQLDuration(d time.Duration) *metricsql.DurationExpr {
 	// DurationExpr has no public constructor. Parse only our generated duration.
 	e, err := metricsql.Parse("m offset " + fmt.Sprintf("%dms", d.Milliseconds()))
@@ -621,7 +705,21 @@ func metricsQLRollup(name string, histogramFallback promql.FunctionCall) promql.
 		step := int64(vectors[1][0].F)
 		lookback := int64(vectors[2][0].F)
 		instant := vectors[3][0].F != 0
-		points := matrix[0].Floats
+		// metricsQLWithNextSample moved the selector a lookback ahead.
+		ahead := int64(0)
+		if len(vectors) > 4 {
+			ahead = lookback
+		}
+		end := enh.Ts - vs.Offset.Milliseconds() - ahead
+		if vs.Timestamp != nil {
+			end = *vs.Timestamp - vs.OriginalOffset.Milliseconds()
+		}
+		input, after := seriesSplit(matrix[0], end)
+		next := math.NaN()
+		if ahead > 0 && len(after.Floats) > 0 && after.Floats[0].T <= int64(vectors[4][0].F) {
+			next = after.Floats[0].F
+		}
+		points := input.Floats
 		maxPrev := step
 		if !instant {
 			maxPrev = metricsQLSampleInterval(points, step)
@@ -638,13 +736,9 @@ func metricsQLRollup(name string, histogramFallback promql.FunctionCall) promql.
 				window = min(max(step, maxPrev), lookback)
 			}
 		}
-		end := enh.Ts - vs.Offset.Milliseconds()
-		if vs.Timestamp != nil {
-			end = *vs.Timestamp - vs.OriginalOffset.Milliseconds()
-		}
 		start := end - window
 		if metricsQLDeltaWindowFunctions[name] {
-			if meta := deltaSeriesOf(vs, matrix[0].Metric); meta != nil {
+			if meta := deltaSeriesOf(vs, input.Metric); meta != nil {
 				value, ok := meta.deltaWindowSum(start, end)
 				if !ok {
 					return enh.Out, nil
@@ -655,7 +749,7 @@ func metricsQLRollup(name string, histogramFallback promql.FunctionCall) promql.
 				return append(enh.Out, promql.Sample{F: value}), nil
 			}
 		}
-		series := seriesAfter(matrix[0], start)
+		series := seriesAfter(input, start)
 		if name == "default_rollup" {
 			if len(series.Floats)+len(series.Histograms) == 0 || endsWithStaleMarker(series) {
 				return enh.Out, nil
@@ -666,15 +760,81 @@ func metricsQLRollup(name string, histogramFallback promql.FunctionCall) promql.
 			// Native histograms retain the existing Prometheus calculations.
 			copySelector := *ms
 			copySelector.Range = time.Duration(window) * time.Millisecond
+			if ahead > 0 {
+				// Prometheus reads the window end from the selector offset.
+				original := *vs
+				original.Offset += time.Duration(ahead) * time.Millisecond
+				copySelector.VectorSelector = &original
+			}
 			return histogramFallback(nil, promql.Matrix{series}, parser.Expressions{&copySelector}, enh)
 		}
 		first := len(points) - len(series.Floats)
-		value := metricsQLCounterValue(name, points, first, start, maxPrev, lookback)
+		value := metricsQLCounterValue(name, points, first, start, maxPrev, lookback, next)
 		if math.IsNaN(value) {
 			return enh.Out, nil
 		}
 		return append(enh.Out, promql.Sample{F: value}), nil
 	}
+}
+
+// metricsQLWithNextSample lets increase and delta in a range query see the
+// sample after each window. VictoriaMetrics uses it to decide whether a
+// series' first sample starts the counter (realNextValue in rollupDelta), and
+// reads no sample after the query end. Each selector reads a lookback past
+// the step, and a sixth argument holds the last time the next sample may have.
+// ponytail: looks one lookback ahead; a series scraped less often keeps the
+// old rule for its first sample.
+func metricsQLWithNextSample(expr parser.Expr, end time.Time) bool {
+	changed := false
+	defaultRollup := metricsQLInternalPrefix + "default_rollup"
+	parser.Inspect(expr, func(node parser.Node, path []parser.Node) error {
+		call, ok := node.(*parser.Call)
+		if ok && call.Func == parser.Functions[defaultRollup] {
+			// The caller prints expr, and this function's name is the engine name last_over_time.
+			named := *call.Func
+			named.Name = defaultRollup
+			call.Func = &named
+		}
+		if !ok || len(call.Args) != 5 || (call.Func.Name != metricsQLInternalPrefix+"increase" && call.Func.Name != metricsQLInternalPrefix+"delta") {
+			return nil
+		}
+		matrix, ok := call.Args[0].(*parser.MatrixSelector)
+		if !ok {
+			return nil
+		}
+		vs, ok := matrix.VectorSelector.(*parser.VectorSelector)
+		lookback, isLookback := call.Args[3].(*parser.NumberLiteral)
+		instant, isInstant := call.Args[4].(*parser.NumberLiteral)
+		if !ok || !isLookback || !isInstant || instant.Val != 0 || vs.Timestamp != nil || vs.StartOrEnd != 0 {
+			return nil
+		}
+		last := end.UnixMilli() - vs.OriginalOffset.Milliseconds()
+		for _, parent := range path {
+			if subquery, ok := parent.(*parser.SubqueryExpr); ok {
+				if subquery.Timestamp != nil || subquery.StartOrEnd != 0 {
+					return nil
+				}
+				last -= subquery.OriginalOffset.Milliseconds()
+			}
+		}
+		ahead := time.Duration(lookback.Val) * time.Millisecond
+		vs.OriginalOffset -= ahead
+		matrix.Range += ahead
+		call.Args = append(call.Args, &parser.NumberLiteral{Val: float64(last)})
+		changed = true
+		return nil
+	})
+	return changed
+}
+
+// seriesSplit splits series into the points at or before end and those after.
+func seriesSplit(series promql.Series, end int64) (promql.Series, promql.Series) {
+	after := series
+	floats := sort.Search(len(series.Floats), func(i int) bool { return series.Floats[i].T > end })
+	histograms := sort.Search(len(series.Histograms), func(i int) bool { return series.Histograms[i].T > end })
+	series.Floats, after.Floats = series.Floats[:floats], series.Floats[floats:]
+	series.Histograms, after.Histograms = series.Histograms[:histograms], series.Histograms[histograms:]
+	return series, after
 }
 
 // seriesAfter keeps the points after start. Range windows are left-open.
@@ -755,14 +915,19 @@ func metricsQLSampleInterval(points []promql.FPoint, fallback int64) int64 {
 	}
 }
 
-func metricsQLCounterValue(name string, points []promql.FPoint, first int, start, maxPrev, lookback int64) float64 {
+// next is the series' first sample after the window, or NaN.
+func metricsQLCounterValue(name string, points []promql.FPoint, first int, start, maxPrev, lookback int64, next float64) float64 {
 	prev := first - 1
+	if name == "increase_prometheus" {
+		// Prometheus ignores the sample before the window.
+		prev = -1
+	}
 	havePrev := prev >= 0 && points[prev].T > start-maxPrev
 	isRate := name == "rate" || name == "irate"
 	if first == len(points) {
 		return math.NaN()
 	}
-	isIncrease := name == "increase" || name == "increase_pure"
+	isIncrease := name == "increase" || name == "increase_pure" || name == "increase_prometheus"
 	if !havePrev && (isIncrease || name == "delta") && prev >= 0 && points[first].T-points[prev].T < lookback {
 		havePrev = true
 	}
@@ -773,10 +938,16 @@ func metricsQLCounterValue(name string, points []promql.FPoint, first int, start
 		baseline = points[prev].F
 	} else if name == "increase_pure" {
 		baseline = 0
+	} else if name == "increase_prometheus" {
+		if first+1 == len(points) {
+			return math.NaN()
+		}
 	} else if !isRate {
 		var delta float64
 		if first+1 < len(points) {
 			delta = points[first+1].F - points[first].F
+		} else if !math.IsNaN(next) {
+			delta = next - points[first].F
 		}
 		if math.Abs(baseline) < 10*(math.Abs(delta)+1) {
 			baseline = 0
@@ -815,6 +986,101 @@ func metricsQLCounterValue(name string, points []promql.FPoint, first int, start
 		value /= seconds
 	}
 	return value
+}
+
+const metricsQLDropNaNName = metricsQLInternalPrefix + "drop_nan"
+
+func init() {
+	parser.Functions[metricsQLDropNaNName] = &parser.Function{Name: metricsQLDropNaNName, ArgTypes: []parser.ValueType{parser.ValueTypeVector}, ReturnType: parser.ValueTypeVector}
+	promql.FunctionCalls[metricsQLDropNaNName] = func(vectors []promql.Vector, _ promql.Matrix, _ parser.Expressions, enh *promql.EvalNodeHelper) (promql.Vector, annotations.Annotations) {
+		for _, sample := range vectors[0] {
+			if sample.H != nil || !math.IsNaN(sample.F) {
+				enh.Out = append(enh.Out, sample)
+			}
+		}
+		return enh.Out, nil
+	}
+	// MetricsQL rollups return no value where Prometheus returns NaN. Dropping it
+	// inside the rollup spares the aggregation operand another pass over its
+	// whole matrix, which would double the sample count the engine holds.
+	for name, function := range parser.Functions {
+		if strings.HasPrefix(name, metricsQLInternalPrefix) || name == metricsQLDefaultRollupName || function.ReturnType != parser.ValueTypeVector || !slices.Contains(function.ArgTypes, parser.ValueTypeMatrix) {
+			continue
+		}
+		if call := promql.FunctionCalls[name]; call != nil {
+			promql.FunctionCalls[name] = metricsQLRollupWithoutNaN(call)
+			metricsQLNaNFreeRollups[name] = true
+		}
+	}
+}
+
+// metricsQLNaNFreeRollups are the matrix-argument functions that return no
+// sample where the result would be NaN. The engine parser leaves them unwrapped.
+var metricsQLNaNFreeRollups = map[string]bool{}
+
+func metricsQLRollupWithoutNaN(call promql.FunctionCall) promql.FunctionCall {
+	return func(vectors []promql.Vector, matrix promql.Matrix, args parser.Expressions, enh *promql.EvalNodeHelper) (promql.Vector, annotations.Annotations) {
+		out, warnings := call(vectors, matrix, args, enh)
+		kept := out[:0]
+		for _, sample := range out {
+			if sample.H != nil || !math.IsNaN(sample.F) {
+				kept = append(kept, sample)
+			}
+		}
+		return kept, warnings
+	}
+}
+
+// metricsQLEngineParser parses queries for the engine. VictoriaMetrics treats
+// NaN as no value: aggregations skip it, `or` and union fill it from a later
+// operand, `and` does not match it and absent counts it as absent. Prometheus
+// keeps NaN, so one NaN series makes avg or sum NaN, which the response drops.
+// The parser wraps those operands in drop_nan. The fast paths parse with the
+// inner parser, so they still recognise their shapes.
+type metricsQLEngineParser struct {
+	parser.Parser
+}
+
+func (p metricsQLEngineParser) ParseExpr(input string) (parser.Expr, error) {
+	expr, err := p.Parser.ParseExpr(input)
+	if err != nil {
+		return nil, err
+	}
+	parser.Inspect(expr, func(node parser.Node, _ []parser.Node) error {
+		switch n := node.(type) {
+		case *parser.AggregateExpr:
+			n.Expr = metricsQLDropNaN(n.Expr)
+		case *parser.BinaryExpr:
+			if n.Op.IsSetOperator() {
+				n.LHS, n.RHS = metricsQLDropNaN(n.LHS), metricsQLDropNaN(n.RHS)
+			}
+		case *parser.Call:
+			if n.Func.Name == "absent" || n.Func.Name == metricsQLUnionName {
+				for index, arg := range n.Args {
+					n.Args[index] = metricsQLDropNaN(arg)
+				}
+			}
+		}
+		return nil
+	})
+	return expr, nil
+}
+
+// metricsQLDropNaN wraps expr in drop_nan unless it cannot return NaN. The
+// MetricsQL rollups drop NaN values, and leaving them unwrapped keeps
+// sum(rate(...)) and avg(deriv(...)) free of another pass. Selectors stay bare because absent
+// reads its labels from them.
+func metricsQLDropNaN(expr parser.Expr) parser.Expr {
+	switch e := unparenExpr(expr).(type) {
+	case *parser.VectorSelector, *parser.NumberLiteral:
+		return expr
+	case *parser.Call:
+		name, internal := strings.CutPrefix(e.Func.Name, metricsQLInternalPrefix)
+		if e.Func.Name == metricsQLDefaultRollupName || metricsQLNaNFreeRollups[e.Func.Name] || (internal && (slices.Contains(metricsQLCounterFunctions, name) || metricsQLPureCounterFunctions[name] != "")) {
+			return expr
+		}
+	}
+	return &parser.Call{Func: parser.Functions[metricsQLDropNaNName], Args: parser.Expressions{expr}, PosRange: expr.PositionRange()}
 }
 
 // MetricsQL returns numeric constants as vectors and removes NaN output points.
@@ -879,6 +1145,11 @@ func metricsQLDefaultSelectors(expr metricsql.Expr) metricsql.Expr {
 	case *metricsql.MetricExpr:
 		return &metricsql.FuncExpr{Name: "default_rollup", Args: []metricsql.Expr{e}}
 	case *metricsql.RollupExpr:
+		if number, ok := e.Expr.(*metricsql.NumberExpr); ok && e.Window == nil && !e.ForSubquery() {
+			// VictoriaMetrics binds `60 offset 7d` to the number and leaves
+			// it unchanged. Prometheus rejects offset on a number.
+			return number
+		}
 		if _, raw := e.Expr.(*metricsql.MetricExpr); !raw {
 			e.Expr = metricsQLDefaultSelectors(e.Expr)
 		}

@@ -758,7 +758,7 @@ accepted as a fallback for `CH_LOG_SCHEMA_LAYOUT`.
 | `CH_AGGREGATE_MAX_THREADS` | `1` | ClickHouse `max_threads` for pushed-down instant aggregations; `0` leaves the ClickHouse default |
 | `SNUFFLE_RANGE_PUSHDOWN` | `true` | Enable SQL range fast paths: native selectors, counter and basic over-time rollups, aggregations (including nested counts), scalar arithmetic, plain `or` unions, and outer `running_sum`; PostHog aggregate rollups are also supported. Unsupported expressions and native histogram data use the engine. `false` keeps every range query in the engine |
 | `CH_RANGE_QUERY_MAX_THREADS` | `8` | ClickHouse `max_threads` for range pushdowns and PostHog-layout sample reads; `0` leaves the ClickHouse default |
-| `CH_RANGE_PUSHDOWN_MAX_EXPANSION` | `512` | Maximum sample-to-step expansion for range pushdown (including lookback history for native queries); wider windows use the engine |
+| `CH_RANGE_PUSHDOWN_MAX_EXPANSION` | `512` | Maximum sample-to-step expansion for range pushdown (including lookback history for native queries); wider windows use the engine. A bare selector on the native path reads `step + 2×lookback` before each step, so with the default 5m lookback it uses the engine below a step of about 1.2s |
 | `SNUFFLE_RANGE_CACHE_MAX_BYTES` | `536870912` (512 MiB) | Memory limit of the [range result cache](#range-result-cache) in bytes; `0` disables the cache |
 | `SNUFFLE_RANGE_CACHE_OFFSET` | `5m` | Age below which the range result cache does not keep a step, because samples can still arrive |
 | `SNUFFLE_RANGE_CACHE_TTL` | `1h` | Time after which a range result cache entry expires and every step is evaluated again |
@@ -767,6 +767,7 @@ accepted as a fallback for `CH_LOG_SCHEMA_LAYOUT`.
 | `SNUFFLE_LOG_RETENTION` | `720h` | Expiry assigned to log rows received through Loki push |
 | `SNUFFLE_METRICS_RETENTION` | `2160h` | Expiry assigned to PostHog metric rows received through remote write |
 | `SNUFFLE_LOG_QUERY_MAX_ROWS` | `100000` | Maximum raw log rows read by a LogQL query |
+| `SNUFFLE_LOG_QUERY_TOP_K_SETTING` | `true` | Send `query_plan_max_limit_for_top_k_optimization` with raw log queries so ClickHouse can stop at the limit; set `false` for a ClickHouse server too old to know the setting (it rejects the query as `UNKNOWN_SETTING`) |
 
 ### Tenancy and self-observability
 

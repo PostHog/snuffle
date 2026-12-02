@@ -132,7 +132,11 @@ func (s *Server) evalRangeQueryBackends(ctx context.Context, prepared metricsQLQ
 		}
 		return rangeQueryResult{backend: "fastpath_range", floats: true, groups: groups}, nil
 	}
-	return s.evalRangeEngine(ctx, "prometheus", s.queryable, prepared.query, prepared.runningSum, start, end, step)
+	query := prepared.query
+	if expr, err := s.parser.ParseExpr(query); err == nil && metricsQLWithNextSample(expr, end) {
+		query = expr.String()
+	}
+	return s.evalRangeEngine(ctx, "prometheus", s.queryable, query, prepared.runningSum, start, end, step)
 }
 
 // evalRangeEngine evaluates query with the PromQL engine over queryable.
@@ -229,6 +233,15 @@ func (s *Server) rangeCacheable(query string, prepared metricsQLQuery, start, en
 			}
 		case *parser.SubqueryExpr:
 			if selector.Timestamp != nil || selector.StartOrEnd != 0 || selector.OriginalOffset < 0 || selector.OriginalOffsetExpr != nil || selector.RangeExpr != nil || selector.StepExpr != nil {
+				cacheable = false
+			}
+		case *parser.Call:
+			// increase and delta read the sample after each window to decide a
+			// new counter's first increase (metricsQLWithNextSample and both
+			// pushdowns), so a step can change when a later sample arrives.
+			// ponytail: never cached, even when offset far enough back to be
+			// settled; cache them once the cutoff accounts for the next sample.
+			if selector.Func.Name == metricsQLInternalPrefix+"increase" || selector.Func.Name == metricsQLInternalPrefix+"delta" {
 				cacheable = false
 			}
 		}

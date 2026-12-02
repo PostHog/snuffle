@@ -126,6 +126,12 @@ func TestEndToEndClickHouse(t *testing.T) {
 	t.Run("aggregates over an empty vector", func(t *testing.T) {
 		assertEmptyAggregates(t, api.URL)
 	})
+	t.Run("binary operators keep the lookback", func(t *testing.T) {
+		assertBinaryOpLookback(t, cfg, api.URL)
+	})
+	t.Run("replaced series end at their stale marker", func(t *testing.T) {
+		assertReplacedSeriesStaleness(t, cfg)
+	})
 	if !cfg.postHogSchemaLayout() {
 		assertMetricsQLRunningSumQuery(t, api.URL)
 		assertMetricsQLSumOverTimeSubqueryQuery(t, api.URL)
@@ -146,6 +152,15 @@ func TestEndToEndClickHouse(t *testing.T) {
 	})
 	t.Run("or with a number", func(t *testing.T) {
 		assertOrWithNumber(t, api.URL)
+	})
+	t.Run("offset after a number", func(t *testing.T) {
+		assertOffsetAfterNumber(t, api.URL)
+	})
+	t.Run("histogram_share", func(t *testing.T) {
+		assertHistogramShare(t, api.URL)
+	})
+	t.Run("aggregations skip NaN", func(t *testing.T) {
+		assertNaNSkipped(t, api.URL)
 	})
 	if cfg.postHogSchemaLayout() {
 		t.Run("filtered label discovery", func(t *testing.T) {

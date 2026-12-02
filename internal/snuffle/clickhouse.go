@@ -255,7 +255,10 @@ func clickHouseQueryError(err error, context string) error {
 // ClickHouse rejected with TOO_MANY_SIMULTANEOUS_QUERIES.
 var clickHouseBusyBackoff = []time.Duration{50 * time.Millisecond, 200 * time.Millisecond, 800 * time.Millisecond}
 
-const clickHouseTooManySimultaneousQueries = 202
+const (
+	clickHouseTooManySimultaneousQueries = 202
+	clickHouseUnknownSetting             = 115
+)
 
 // queryWhenNotBusy starts a query, retrying while ClickHouse rejects it for
 // too many simultaneous queries for the user. ClickHouse refuses such a query
@@ -265,6 +268,13 @@ func queryWhenNotBusy(ctx context.Context, conn clickhouse.Conn, sql string) (dr
 	for attempt := 0; ; attempt++ {
 		rows, err := conn.Query(ctx, sql)
 		var exception *clickhouse.Exception
+		if errors.As(err, &exception) && exception.Code == clickHouseUnknownSetting && strings.HasSuffix(sql, logQLTopKSetting) {
+			// ponytail: retried on every raw log query against servers older
+			// than the setting; that first try fails at parse time, so it is cheap.
+			sql = strings.TrimSuffix(sql, logQLTopKSetting)
+			attempt--
+			continue
+		}
 		if err == nil || attempt >= len(clickHouseBusyBackoff) || !errors.As(err, &exception) || exception.Code != clickHouseTooManySimultaneousQueries {
 			return rows, err
 		}

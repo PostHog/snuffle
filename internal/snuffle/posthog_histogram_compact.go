@@ -237,7 +237,7 @@ func (evaluator *compactHistogramEvaluator) advance(ctx context.Context, until i
 				if evaluator.delta {
 					value = evaluator.deltaWindowSum(index, firstPoint, window)
 				} else {
-					value = metricsQLCounterValue(plan.function, evaluator.history[index], firstPoint, start, maxPrevious, plan.lookback)
+					value = metricsQLCounterValue(plan.function, evaluator.history[index], firstPoint, start, maxPrevious, plan.lookback, math.NaN())
 				}
 				if !math.IsNaN(value) {
 					column[evaluator.grid].add(value)
@@ -274,6 +274,12 @@ func (evaluator *compactHistogramEvaluator) deltaWindowSum(index, first int, win
 func (evaluator *compactHistogramEvaluator) add(ctx context.Context, sample postHogHistogramSample) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	// A stale marker is not a sample of any range, so the counter functions
+	// never see it, and points after it follow the points before it, as in
+	// the engine.
+	if isPostHogStaleHistogram(sample) {
+		return nil
 	}
 	if evaluator.haveSource && evaluator.sourceID != sample.id {
 		if err := evaluator.advance(ctx, 0, true); err != nil {
@@ -408,8 +414,7 @@ func (evaluator *compactHistogramEvaluator) result(ctx context.Context) (promql.
 
 // evaluate applies the quantile call of plan to the summed buckets. Plans that
 // share the bucket expression share the evaluator, so one read of the buckets
-// serves several quantiles. The result keeps NaN points: in a union they still
-// hide a later operand's series with the same labels, as in the engine.
+// serves several quantiles. The result keeps NaN points; callers drop them.
 func (evaluator *compactHistogramEvaluator) evaluate(ctx context.Context, plan *compactHistogramPlan) (promql.Matrix, error) {
 	vectors := make([]promql.Vector, len(plan.call.Args))
 	for index, arg := range plan.call.Args {
@@ -784,13 +789,11 @@ func (union *compactHistogramUnion) add(matrix promql.Matrix) {
 		signature := series.Metric.DropMetricName().String()
 		key := series.Metric.String()
 		for _, point := range series.Floats {
-			if union.present[point.T][signature] {
+			// NaN is no value in MetricsQL, so it hides no later operand.
+			if math.IsNaN(point.F) || union.present[point.T][signature] {
 				continue
 			}
 			marks = append(marks, mark{point.T, signature})
-			if math.IsNaN(point.F) {
-				continue
-			}
 			index, exists := union.byLabels[key]
 			if !exists {
 				index = len(union.result)

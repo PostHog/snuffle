@@ -599,7 +599,9 @@ func TestRangeCacheableRejectsQueriesThatDependOnTheRange(t *testing.T) {
 		want  bool
 	}{
 		{query: `sum(rate(m[5m])) by (job)`, end: end, want: true},
-		{query: `sum(increase(m[5m] offset 1h)) / count(m)`, end: end, want: true},
+		{query: `sum(rate(m[5m] offset 1h)) / count(m)`, end: end, want: true},
+		{query: `sum(increase(m[5m] offset 1h)) / count(m)`, end: end},
+		{query: `delta(m[5m])`, end: end},
 		{query: `max_over_time(rate(m[1m])[10m:1m])`, end: end, want: true},
 		{query: `m @ end()`, end: end},
 		{query: `m @ start()`, end: end},

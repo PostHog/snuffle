@@ -2,6 +2,7 @@ package snuffle
 
 import (
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -21,20 +22,20 @@ func TestPrepareMetricsQLQueryRewrites(t *testing.T) {
 		// metricsQLOnly marks syntax the Prometheus parser does not accept.
 		metricsQLOnly bool
 	}{
-		{name: "bare selector range", query: "sum(m)", want: "sum(__snuffle_default_rollup(m[315000ms], 0, 15000, 300000, 0))"},
+		{name: "bare selector range", query: "sum(m)", want: "sum(__snuffle_default_rollup(m[615000ms], 0, 15000, 300000, 0))"},
 		{name: "bare selector instant reads the lookback only", query: "m", instant: true, want: "__snuffle_default_rollup(m[300000ms], 0, 15000, 300000, 1)"},
 		{name: "counter keeps explicit window", query: "rate(m[1m])", want: "__snuffle_rate(m[360000ms], 60000, 15000, 300000, 0)"},
 		{name: "timestamp keeps its selector", query: "timestamp(m)", want: "timestamp(m)"},
 		{name: "timestamp with offset keeps its selector", query: "timestamp(m offset 1m)", want: "timestamp(m offset 60000ms)"},
 		{name: "absent keeps its selector", query: `absent(m{job="x"})`, want: `absent(m{job="x"})`},
-		{name: "absent wraps inner expressions", query: "absent(sum(m))", want: "absent(sum(__snuffle_default_rollup(m[315000ms], 0, 15000, 300000, 0)))"},
-		{name: "prometheus function unknown to metricsql", query: "histogram_count(m)", want: "histogram_count(__snuffle_default_rollup(m[315000ms], 0, 15000, 300000, 0))"},
+		{name: "absent wraps inner expressions", query: "absent(sum(m))", want: "absent(sum(__snuffle_default_rollup(m[615000ms], 0, 15000, 300000, 0)))"},
+		{name: "prometheus function unknown to metricsql", query: "histogram_count(m)", want: "histogram_count(__snuffle_default_rollup(m[615000ms], 0, 15000, 300000, 0))"},
 		{name: "unknown function with spaces and nested call", query: "histogram_sum (rate(m[5m]))", want: "histogram_sum(__snuffle_rate(m[600000ms], 300000, 15000, 300000, 0))"},
 		{name: "zero argument prometheus function", query: "pi()", want: "pi()"},
-		{name: "function name inside a string", query: `label_replace(m, "a", "info(", "b", ".*")`, want: `label_replace(__snuffle_default_rollup(m[315000ms], 0, 15000, 300000, 0), "a", "info(", "b", ".*")`},
+		{name: "function name inside a string", query: `label_replace(m, "a", "info(", "b", ".*")`, want: `label_replace(__snuffle_default_rollup(m[615000ms], 0, 15000, 300000, 0), "a", "info(", "b", ".*")`},
 		{name: "rollup argument index", query: "hoeffding_bound_lower(0.9, m[5m])", want: "hoeffding_bound_lower(0.9, m[300000ms])", metricsQLOnly: true},
 		{name: "quantile rollup argument index", query: "quantile_over_time(0.9, m)", want: "quantile_over_time(0.9, m[15000ms])"},
-		{name: "subquery uses its own step", query: "rate(sum(m)[5m:1m])", want: "__snuffle_rate(sum(__snuffle_default_rollup(m[360000ms], 0, 60000, 300000, 0))[600000ms:60000ms], 300000, 15000, 300000, 0)"},
+		{name: "subquery uses its own step", query: "rate(sum(m)[5m:1m])", want: "__snuffle_rate(sum(__snuffle_default_rollup(m[660000ms], 0, 60000, 300000, 0))[600000ms:60000ms], 300000, 15000, 300000, 0)"},
 		{name: "subquery step units resolve against the subquery step", query: "max_over_time(rate(m)[1h:1m])", instant: true, want: "max_over_time(__snuffle_rate(m[360000ms], 0, 60000, 300000, 0)[3600000ms:60000ms])"},
 		{name: "numeric argument becomes a vector", query: "abs(-1)", want: "abs(vector(-1))"},
 		{name: "or with a number uses a vector", query: "sum(m) or 0", instant: true, want: "sum(__snuffle_default_rollup(m[300000ms], 0, 15000, 300000, 1)) or vector(0)"},
@@ -71,7 +72,7 @@ func TestPrepareMetricsQLQueryRunningSum(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
-	if !prepared.runningSum || prepared.query != "sum(__snuffle_default_rollup(m[315000ms], 0, 15000, 300000, 0))" {
+	if !prepared.runningSum || prepared.query != "sum(__snuffle_default_rollup(m[615000ms], 0, 15000, 300000, 0))" {
 		t.Fatalf("unexpected result: %#v", prepared)
 	}
 	for _, tc := range []struct{ query, wantErr string }{
@@ -150,10 +151,10 @@ func TestMetricsQLValueDoesNotAliasEngineMatrix(t *testing.T) {
 
 func TestMetricsQLCounterValueGuardsZeroDuration(t *testing.T) {
 	points := []promql.FPoint{{T: 1000, F: 1}, {T: 1000, F: 5}}
-	if got := metricsQLCounterValue("rate", points, 0, 0, 1000, 300000); !math.IsNaN(got) {
+	if got := metricsQLCounterValue("rate", points, 0, 0, 1000, 300000, math.NaN()); !math.IsNaN(got) {
 		t.Fatalf("rate over a zero duration = %v, want NaN", got)
 	}
-	if got := metricsQLCounterValue("increase", points, 0, 0, 1000, 300000); got != 5 {
+	if got := metricsQLCounterValue("increase", points, 0, 0, 1000, 300000, math.NaN()); got != 5 {
 		t.Fatalf("increase = %v, want 5", got)
 	}
 }
@@ -222,5 +223,49 @@ func TestPrepareMetricsQLQueryQuotesDottedNames(t *testing.T) {
 		if _, err := p.ParseExpr(prepared.query); err != nil {
 			t.Errorf("Prometheus rejected %q (from %q): %v", prepared.query, query, err)
 		}
+	}
+}
+
+// TestMetricsQLSkipsNaN checks that NaN is no value (ENG-051). Expectations are
+// VictoriaMetrics (Docker, victoriametrics/victoria-metrics:latest) answers to
+// the same instant queries.
+func TestMetricsQLSkipsNaN(test *testing.T) {
+	const (
+		nan  = `label_replace(vector(0)/vector(0), "a", "nan", "", "")`
+		two  = `label_replace(vector(2), "a", "two", "", "")`
+		four = `label_replace(vector(4), "a", "four", "", "")`
+	)
+	for _, testcase := range []struct{ query, want string }{
+		{`avg(` + nan + ` or ` + two + `)`, `{} => 2`},
+		{`sum(` + nan + ` or ` + two + `)`, `{} => 2`},
+		{`min(` + nan + ` or ` + two + `)`, `{} => 2`},
+		{`max(` + nan + ` or ` + two + `)`, `{} => 2`},
+		{`count(` + nan + ` or ` + two + `)`, `{} => 1`},
+		{`group(` + nan + ` or ` + two + `)`, `{} => 1`},
+		{`quantile(0.5, ` + nan + ` or ` + two + ` or ` + four + `)`, `{} => 3`},
+		{`stddev(` + nan + ` or ` + two + ` or ` + four + `)`, `{} => 1`},
+		{`count_values("v", ` + nan + ` or ` + two + `)`, `{v="2"} => 1`},
+		{`topk(2, ` + nan + ` or ` + two + `)`, `{a="two"} => 2`},
+		{`median(` + nan + ` or ` + two + `)`, `{} => 2`},
+		{`avg(vector(0)/vector(0))`, ``},
+		{`count(vector(0)/vector(0))`, ``},
+		{`vector(0)/vector(0)`, ``},
+		{`(vector(0)/vector(0)) or vector(3)`, `{} => 3`},
+		{`union(vector(0)/vector(0), vector(3))`, `{} => 3`},
+		{`vector(1) and (vector(0)/vector(0))`, ``},
+		{`vector(1) unless (vector(0)/vector(0))`, `{} => 1`},
+		{`absent(vector(0)/vector(0))`, `{} => 1`},
+		// The group_left rewrite (ENG-049) sits inside the aggregation.
+		{`sum((` + nan + ` or ` + two + `) * on() group_left(l) label_set(vector(3), "l", "v"))`, `{} => 6`},
+	} {
+		test.Run(testcase.query, func(test *testing.T) {
+			var got []string
+			for _, sample := range evaluateMetricsQL(test, labelsTestQueryable(), testcase.query, false).(promql.Vector) {
+				got = append(got, sample.Metric.String()+" => "+strconv.FormatFloat(sample.F, 'g', -1, 64))
+			}
+			if strings.Join(got, ";") != testcase.want {
+				test.Fatalf("got %q, want %q", strings.Join(got, ";"), testcase.want)
+			}
+		})
 	}
 }

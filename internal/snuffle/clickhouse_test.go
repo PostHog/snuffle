@@ -18,9 +18,11 @@ type busyConn struct {
 	busy  int32
 	err   error
 	calls atomic.Int32
+	sql   []string
 }
 
-func (c *busyConn) Query(context.Context, string, ...any) (driver.Rows, error) {
+func (c *busyConn) Query(_ context.Context, sql string, _ ...any) (driver.Rows, error) {
+	c.sql = append(c.sql, sql)
 	if c.calls.Add(1) <= c.busy {
 		if c.err != nil {
 			return nil, c.err
@@ -90,5 +92,24 @@ func TestQueryRowsStopsRetryingWhenTheRequestEnds(t *testing.T) {
 	}
 	if elapsed := time.Since(started); elapsed > 5*time.Second {
 		t.Fatalf("QueryRows waited %s after the request ended", elapsed)
+	}
+}
+
+// A server older than query_plan_max_limit_for_top_k_optimization rejects it
+// as UNKNOWN_SETTING; the raw log query is rerun without it instead of failing.
+func TestQueryRowsRetriesWithoutUnknownTopKSetting(t *testing.T) {
+	conn := &busyConn{busy: 1, err: &clickhouse.Exception{Code: 115, Name: "UNKNOWN_SETTING"}}
+	client := withBusyConn(t, conn)
+	sql := "SELECT 1 ORDER BY timestamp DESC, observed_ns DESC LIMIT 50" + logQLTopKSetting
+	if err := client.QueryRows(context.Background(), sql, func(clickHouseRow) error { return nil }); err != nil {
+		t.Fatalf("QueryRows returned %v, want success without the setting", err)
+	}
+	if len(conn.sql) != 2 || conn.sql[1] != "SELECT 1 ORDER BY timestamp DESC, observed_ns DESC LIMIT 50" {
+		t.Fatalf("queries sent = %q, want the original and then one without the setting", conn.sql)
+	}
+	conn = &busyConn{busy: 1, err: &clickhouse.Exception{Code: 115, Name: "UNKNOWN_SETTING"}}
+	client = withBusyConn(t, conn)
+	if err := client.QueryRows(context.Background(), "SELECT 1 SETTINGS other = 1", func(clickHouseRow) error { return nil }); err == nil || len(conn.sql) != 1 {
+		t.Fatalf("other unknown settings: err=%v queries=%q, want the error after one query", err, conn.sql)
 	}
 }
