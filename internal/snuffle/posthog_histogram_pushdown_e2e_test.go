@@ -120,6 +120,8 @@ func TestPostHogHistogramPushdownMatchesEngine(test *testing.T) {
 		`drop_common_labels(increase(` + metric + `_count[1h]), label_set(increase(` + metric + `_sum[1h]), "part", "sum"))`,
 		`union(increase(` + metric + `_count[1h]), increase(` + metric + `_sum[1h]), increase(` + metric + `_count[2h]) * 0 + 7)`,
 		`(label_set(` + quantile("0.5", "1h") + `, "q", "0.5"), label_set(` + quantile("0.99", "1h") + `, "q", "0.99"))`,
+		// A pushed rollup next to a bare selector, which prepares to default_rollup.
+		`sum(increase(` + metric + `_count[1h])) + count(` + metric + `_sum) * 0`,
 	}
 	rangeQueries := []struct{ query, step string }{
 		{`histogram_quantile(0.5, sum by (le) (rate(` + metric + `_bucket[5m])))`, "60"},
@@ -127,6 +129,7 @@ func TestPostHogHistogramPushdownMatchesEngine(test *testing.T) {
 		{`sum by ("client.timezone") (increase(` + metric + `_count[15m]))`, "300"},
 		{`increase(` + metric + `_bucket{le="500"}[2m])`, "30"},
 		{`sum(rate(` + metric + `_count))`, "60"},
+		{`sum(rate(` + metric + `_count[5m])) + count(` + metric + `_sum) * 0`, "60"},
 		{`union(label_set(histogram_quantile(0.5, sum by (le) (rate(` + metric + `_bucket[5m]))), "q", "p50"), label_set(histogram_quantile(0.9, sum by (le) (rate(` + metric + `_bucket[5m]))), "q", "p90"))`, "60"},
 		{`drop_common_labels(increase(` + metric + `_count[15m]))`, "300"},
 	}
