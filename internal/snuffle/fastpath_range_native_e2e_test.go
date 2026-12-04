@@ -100,7 +100,7 @@ func TestNativeRangePushdownMatchesEngine(t *testing.T) {
 	postRemoteWriteForTeam(t, api.URL, e2eTeamID+1, req)
 	queryCount := func() float64 {
 		var metric dto.Metric
-		if err := fast.metrics.clickHouseQueries.WithLabelValues("ok").Write(&metric); err != nil {
+		if err := fast.metrics.clickHouseQueries.WithLabelValues("ok", "none").Write(&metric); err != nil {
 			t.Fatal(err)
 		}
 		return metric.GetCounter().GetValue()

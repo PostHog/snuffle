@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
+	"net"
 	"regexp"
 	"strconv"
 	"strings"
@@ -202,7 +204,7 @@ func (c *ClickHouseClient) queryRows(ctx context.Context, sql string, handle fun
 		read := int64(readBytes.Load())
 		elapsed := time.Since(started)
 		recordClickHouseRead(ctx, rowCount, scanned, read, elapsed)
-		c.metrics.observeClickHouseQuery(status, elapsed, rowCount, scanned, read)
+		c.metrics.observeClickHouseQuery(status, clickHouseQueryReason(status, err), elapsed, rowCount, scanned, read)
 	}()
 	ctx = withLogCommentSetting(ctx)
 	ctx = clickhouse.Context(ctx, clickhouse.WithProgress(func(progress *clickhouse.Progress) {
@@ -269,6 +271,39 @@ func clickHouseQueryStatus(ctx context.Context, err error) string {
 		return "limit"
 	}
 	return "error"
+}
+
+// clickHouseQueryReason says why a query has the error status, for the reason
+// label of snuffle_clickhouse_queries_total: declined when Snuffle stopped the
+// read itself to answer from another path; memory, busy or clickhouse when
+// ClickHouse refused or failed the query; network when the connection failed;
+// other for a Snuffle error, such as a row it could not scan. Every other
+// status is its own reason.
+func clickHouseQueryReason(status string, err error) string {
+	if status == "ok" {
+		return "none"
+	}
+	if status != "error" {
+		return status
+	}
+	var exception *clickhouse.Exception
+	var netErr net.Error
+	switch {
+	case errors.Is(err, errCompactHistogramFallback) || errors.Is(err, errCompactHistogramSplit) ||
+		errors.Is(err, errHistogramPushdownUnsupported):
+		return "declined"
+	case errors.As(err, &exception):
+		switch exception.Code {
+		case clickHouseMemoryLimitExceeded:
+			return "memory"
+		case clickHouseTooManySimultaneousQueries:
+			return "busy"
+		}
+		return "clickhouse"
+	case errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF):
+		return "network"
+	}
+	return "other"
 }
 
 // clickHouseBusyBackoff is the wait before each retry of a query that

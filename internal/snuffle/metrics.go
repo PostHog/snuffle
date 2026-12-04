@@ -212,8 +212,8 @@ func newBridgeMetrics() *bridgeMetrics {
 		clickHouseQueries: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "snuffle",
 			Name:      "clickhouse_queries_total",
-			Help:      "Total ClickHouse queries issued by the bridge, by status: ok, canceled (client went away), timeout, limit (a series or sample limit stopped it) or error (ClickHouse or Snuffle failed).",
-		}, []string{"status"}),
+			Help:      "Total ClickHouse queries issued by the bridge, by status: ok, canceled (client went away), timeout, limit (a series or sample limit stopped it) or error (ClickHouse or Snuffle failed). For error, reason is declined (Snuffle stopped the read to use another path), memory, busy, clickhouse, network or other; for every other status it repeats the status, or is none for ok.",
+		}, []string{"status", "reason"}),
 		clickHouseQueryLatency: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: "snuffle",
 			Name:      "clickhouse_query_duration_seconds",
@@ -460,11 +460,11 @@ func (m *bridgeMetrics) observeRemoteRead(status string, duration time.Duration,
 	m.remoteReadReturnedRows.WithLabelValues("exemplar").Add(float64(rows.exemplars))
 }
 
-func (m *bridgeMetrics) observeClickHouseQuery(status string, duration time.Duration, returnedRows, scannedRows, readBytes int64) {
+func (m *bridgeMetrics) observeClickHouseQuery(status, reason string, duration time.Duration, returnedRows, scannedRows, readBytes int64) {
 	if m == nil {
 		return
 	}
-	m.clickHouseQueries.WithLabelValues(status).Inc()
+	m.clickHouseQueries.WithLabelValues(status, reason).Inc()
 	m.clickHouseQueryLatency.WithLabelValues(status).Observe(duration.Seconds())
 	if returnedRows > 0 {
 		m.clickHouseReturnedRows.Add(float64(returnedRows))

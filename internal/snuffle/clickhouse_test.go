@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -137,6 +139,34 @@ func TestClickHouseQueryStatus(t *testing.T) {
 	} {
 		if got := clickHouseQueryStatus(tc.ctx, tc.err); got != tc.want {
 			t.Errorf("clickHouseQueryStatus(%v) = %q, want %q", tc.err, got, tc.want)
+		}
+	}
+}
+
+// A read Snuffle stops to answer from another path is declined, not a
+// failure, and a failure says whether ClickHouse, the connection or Snuffle
+// caused it.
+func TestClickHouseQueryReason(t *testing.T) {
+	for _, tc := range []struct {
+		status string
+		err    error
+		want   string
+	}{
+		{"ok", nil, "none"},
+		{"canceled", context.Canceled, "canceled"},
+		{"limit", seriesLimitError(100), "limit"},
+		{"error", fmt.Errorf("handle clickhouse query row 3: %w", errCompactHistogramFallback), "declined"},
+		{"error", fmt.Errorf("handle clickhouse query row 1: %w", errCompactHistogramSplit), "declined"},
+		{"error", fmt.Errorf("handle clickhouse query row 7: %w", errHistogramPushdownUnsupported), "declined"},
+		{"error", fmt.Errorf("start clickhouse query: %w", &clickhouse.Exception{Code: 241, Name: "MEMORY_LIMIT_EXCEEDED"}), "memory"},
+		{"error", &clickhouse.Exception{Code: 202, Name: "TOO_MANY_SIMULTANEOUS_QUERIES"}, "busy"},
+		{"error", &clickhouse.Exception{Code: 60, Name: "UNKNOWN_TABLE"}, "clickhouse"},
+		{"error", fmt.Errorf("connect clickhouse: %w", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}), "network"},
+		{"error", fmt.Errorf("read clickhouse query result after 0 rows: %w", io.ErrUnexpectedEOF), "network"},
+		{"error", errors.New("handle clickhouse query row 1: sql: Scan error"), "other"},
+	} {
+		if got := clickHouseQueryReason(tc.status, tc.err); got != tc.want {
+			t.Errorf("clickHouseQueryReason(%q, %v) = %q, want %q", tc.status, tc.err, got, tc.want)
 		}
 	}
 }
