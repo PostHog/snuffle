@@ -111,6 +111,12 @@ func TestNativeRangePushdownMatchesEngine(t *testing.T) {
 		`count(count by(group)(native_counter))`, `quantile(0,0/native_counter)`, `min(0/native_counter)`, `count(0/native_counter)`, `quantile(0.6,native_counter)`,
 		`sum(native_counter{group="0"} or native_counter{instance=~"0|1|2"})`,
 		`(native_counter{instance="0"}*2) or native_counter{instance="0"}`,
+		// Unions of one rollup over one metric merge into one series selection;
+		// the branches overlap on instance 2, which is in group 0.
+		`max by (group) (native_counter{group="0",job="api"} or native_counter{group="1",job="api"} or native_counter{instance="2",job="api"})`,
+		`sum by (group) (increase(native_counter{group="0",job="api"}[2m]) / 5 or increase(native_counter{instance="3",job="api"}[2m]) / 5)`,
+		`sum(native_counter{instance=~"0|1"} or native_counter{instance="5"})`,
+		`native_counter{instance="1"} or native_counter{instance="4"}`,
 		`sum(native_counter*2)`, `sum(10/native_counter)`,
 		`sum(rate(native_counter))`, `sum(increase(native_counter[2m] offset 3m))`, `sum(increase(native_counter[2m] offset -1m))`, `sum(rate(native_counter[1m] offset -2m))`, `sum(increase(native_counter[2m])) offset 3m`, `sum(native_counter offset 3m)`, `sum(native_counter) offset 2m`,
 	}

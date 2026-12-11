@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
 )
 
@@ -185,7 +186,7 @@ func (p *nativeRangePlan) expression(expr parser.Expr) (string, bool) {
 // complete left-hand SQL subtree at every branch. Keep every left-hand series
 // and suppress right-hand matches using PromQL's signature (without __name__).
 func (p *nativeRangePlan) union(expr parser.Expr) (string, bool) {
-	var branches []string
+	var leaves []parser.Expr
 	seen := make(map[string]bool)
 	var collect func(parser.Expr) bool
 	collect = func(expr parser.Expr) bool {
@@ -199,24 +200,136 @@ func (p *nativeRangePlan) union(expr parser.Expr) (string, bool) {
 		if seen[key] {
 			return true
 		}
-		if len(branches) >= maxAggregateUnionSelectors {
-			return false
-		}
-		source, ok := p.expression(expr)
-		if !ok {
+		if len(leaves) >= maxAggregateUnionSelectors {
 			return false
 		}
 		seen[key] = true
-		branches = append(branches, fmt.Sprintf("SELECT metric, ts, value, %d AS priority FROM %s", len(branches), source))
+		leaves = append(leaves, expr)
 		return true
 	}
 	if !collect(expr) {
 		return "", false
 	}
+	if source, ok := p.mergedUnion(leaves); ok {
+		return source, true
+	}
+	branches := make([]string, 0, len(leaves))
+	for _, leaf := range leaves {
+		source, ok := p.expression(leaf)
+		if !ok {
+			return "", false
+		}
+		branches = append(branches, fmt.Sprintf("SELECT metric, ts, value, %d AS priority FROM %s", len(branches), source))
+	}
 	return p.add("SELECT metric, ts, value FROM (SELECT *, min(priority) OVER (PARTITION BY arrayFilter(x -> x.1 != '__name__', metric), ts) AS chosen FROM (" + strings.Join(branches, " UNION ALL ") + ")) WHERE priority = chosen"), true
 }
 
+// mergedUnion plans a union whose branches apply the same rollup and scalar
+// arithmetic to one metric and differ only in label matchers, as dashboards
+// write `f(m{a="x"}[w]) or f(m{a="y"}[w]) or ...`. One series selection over
+// every branch's matchers feeds one rollup, so the samples scan and window
+// expansion run once rather than once per branch. A series that several
+// branches select has the same value in each, and distinct series of one
+// metric have distinct labels, so `or` has nothing to suppress.
+func (p *nativeRangePlan) mergedUnion(leaves []parser.Expr) (string, bool) {
+	if len(leaves) < 2 {
+		return "", false
+	}
+	var first *parser.Call
+	var transform scalarTransform
+	var key, metric string
+	selectors := make([]*parser.VectorSelector, 0, len(leaves))
+	for _, leaf := range leaves {
+		call, leafTransform, ok := scalarArithmeticOverCall(leaf)
+		if !ok {
+			return "", false
+		}
+		selector, leafKey, ok := rollupCallShape(call)
+		if !ok {
+			return "", false
+		}
+		leafMetric := exactMetricName(selector.LabelMatchers)
+		if leafMetric == "" {
+			return "", false
+		}
+		if first == nil {
+			first, transform, key, metric = call, leafTransform, leafKey, leafMetric
+		} else if leafKey != key || leafMetric != metric || leafTransform.signature() != transform.signature() {
+			return "", false
+		}
+		selectors = append(selectors, selector)
+	}
+	source, ok := p.rollupSelectors(first, selectors, false)
+	if !ok {
+		return "", false
+	}
+	if transform.identity() {
+		return source, true
+	}
+	// 0/0 is NaN, which MetricsQL aggregations and `or` skip.
+	return p.add("SELECT metric, ts, value FROM (SELECT arrayFilter(x -> x.1 != '__name__', metric) AS metric, ts, " + transform.apply("value") + " AS value FROM " + source + ") WHERE NOT isNaN(value)"), true
+}
+
+// scalarArithmeticOverCall unwraps `call op scalar` and `scalar op call`
+// layers, innermost first, as expression applies them.
+func scalarArithmeticOverCall(expr parser.Expr) (*parser.Call, scalarTransform, bool) {
+	switch e := unparenExpr(expr).(type) {
+	case *parser.Call:
+		return e, scalarTransform{}, true
+	case *parser.BinaryExpr:
+		if !scalarArithmeticOperator(e.Op) {
+			return nil, scalarTransform{}, false
+		}
+		scalar, ok := finiteNumber(e.RHS)
+		child, scalarLeft := e.LHS, false
+		if !ok {
+			scalar, ok = finiteNumber(e.LHS)
+			child, scalarLeft = e.RHS, true
+		}
+		if !ok {
+			return nil, scalarTransform{}, false
+		}
+		call, transform, ok := scalarArithmeticOverCall(child)
+		if !ok {
+			return nil, scalarTransform{}, false
+		}
+		return call, transform.append(e.Op, scalar, scalarLeft), true
+	}
+	return nil, scalarTransform{}, false
+}
+
+// rollupCallShape returns a range function's selector and a key that is equal
+// for two calls exactly when they differ only in the selector's label matchers.
+func rollupCallShape(call *parser.Call) (*parser.VectorSelector, string, bool) {
+	if call.Func == nil || len(call.Args) == 0 {
+		return nil, "", false
+	}
+	matrix, ok := call.Args[0].(*parser.MatrixSelector)
+	if !ok {
+		return nil, "", false
+	}
+	selector, ok := matrix.VectorSelector.(*parser.VectorSelector)
+	if !ok {
+		return nil, "", false
+	}
+	shapeSelector := *selector
+	shapeSelector.Name = ""
+	shapeSelector.LabelMatchers = nil
+	shapeMatrix := *matrix
+	shapeMatrix.VectorSelector = &shapeSelector
+	shapeCall := *call
+	shapeCall.Args = append(parser.Expressions{&shapeMatrix}, call.Args[1:]...)
+	return selector, shapeCall.String(), true
+}
+
 func (p *nativeRangePlan) rollup(expr *parser.Call, sumContributions bool) (string, bool) {
+	return p.rollupSelectors(expr, nil, sumContributions)
+}
+
+// rollupSelectors evaluates expr over the series any of selectors match. The
+// selectors share expr's metric name and differ only in label matchers; nil
+// means expr's own selector.
+func (p *nativeRangePlan) rollupSelectors(expr *parser.Call, selectors []*parser.VectorSelector, sumContributions bool) (string, bool) {
 	call, ok := parseRangeRollupCall(expr, time.Duration(p.step)*time.Millisecond, p.cfg.LookbackDelta)
 	if !ok && expr.Func.Name == metricsQLInternalPrefix+"rate" && len(expr.Args) == 5 {
 		if window, zero := expr.Args[1].(*parser.NumberLiteral); zero && window.Val == 0 {
@@ -254,7 +367,21 @@ func (p *nativeRangePlan) rollup(expr *parser.Call, sumContributions bool) (stri
 		return "", false
 	}
 	mint, maxt := p.start-call.offset-call.matrix, p.end-call.offset
-	selected, ok := selectedSeriesSQL(p.cfg, call.selector.LabelMatchers, mint, maxt, []string{"id", "metric_name", "labels_json"})
+	selectParts := []string{"id", "metric_name", "labels_json"}
+	sampleMatchers := call.selector.LabelMatchers
+	var selected string
+	if len(selectors) > 1 {
+		windows := make([]selectorWindow, len(selectors))
+		for i := range windows {
+			windows[i] = selectorWindow{mint: mint, maxt: maxt}
+		}
+		selected, ok = selectedSeriesUnionSQL(p.cfg, selectors, windows, selectParts)
+		// Every selector names the same metric; the series selection applies
+		// the rest of each selector's matchers.
+		sampleMatchers = []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, exactMetricName(call.selector.LabelMatchers))}
+	} else {
+		selected, ok = selectedSeriesSQL(p.cfg, call.selector.LabelMatchers, mint, maxt, selectParts)
+	}
 	if !ok {
 		return "", false
 	}
@@ -264,7 +391,7 @@ func (p *nativeRangePlan) rollup(expr *parser.Call, sumContributions bool) (stri
 	}
 	selected = p.add("SELECT id, arraySort(" + metric + ") AS metric FROM (" + selected + fmt.Sprintf(" LIMIT %d", p.cfg.MaxSeries) + ")")
 	p.checks = append(p.checks, fmt.Sprintf("SELECT '' AS labels, toInt64(0) AS ts, toFloat64(0) AS value, toUInt8(2) AS status FROM %s HAVING count() >= %d", selected, p.cfg.MaxSeries))
-	where := sampleBaseFilters(p.cfg, call.selector.LabelMatchers, mint, maxt)
+	where := sampleBaseFilters(p.cfg, sampleMatchers, mint, maxt)
 	where = append(where, "id IN (SELECT id FROM "+selected+")")
 	if p.cfg.HistogramsTable != "" {
 		p.checks = append(p.checks, "SELECT '' AS labels, toInt64(0) AS ts, toFloat64(0) AS value, toUInt8(1) AS status FROM (SELECT 1 FROM "+tableName(p.cfg.CHDatabase, p.cfg.HistogramsTable)+" WHERE "+strings.Join(where, " AND ")+" LIMIT 1)")
