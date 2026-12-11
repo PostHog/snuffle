@@ -117,17 +117,58 @@ func TestNativeRangeUnionKeepsBranchesThatDiffer(t *testing.T) {
 	}
 }
 
-// A trailing LIMIT binds to the last SELECT of a UNION, so a merged union
-// that selects series per branch must wrap the union before limiting it.
-func TestNativeRangeUnionCapsCombinedSeries(t *testing.T) {
-	sql, ok := nativeRangeTestPlan(t, `max(lag{topic=~"a.*"} or lag{topic="b"})`)
+// nativeRangeSelectedSeries returns the merged plan's series selection, the
+// first common table expression.
+func nativeRangeSelectedSeries(t *testing.T, query string) string {
+	t.Helper()
+	sql, ok := nativeRangeTestPlan(t, query)
 	if !ok {
 		t.Fatal("not planned")
 	}
-	if !strings.Contains(sql, " UNION DISTINCT ") {
-		t.Fatalf("plan does not union per-branch selections:\n%s", sql)
+	if got := rollupScans(sql); got != 1 {
+		t.Fatalf("rollup scans = %d, want 1:\n%s", got, sql)
 	}
-	if !strings.Contains(sql, "FROM (SELECT * FROM (") || !strings.Contains(sql, ") LIMIT 100)") {
-		t.Fatalf("series limit does not cover the whole union:\n%s", sql)
+	return strings.SplitN(sql, "\n", 2)[0]
+}
+
+func TestNativeRangeUnionCountsOnlyActiveSeries(t *testing.T) {
+	// Series without samples in the window must not count toward the series
+	// limit: each branch alone had the whole limit before the merge.
+	active := "id IN (SELECT id FROM `test`.`metrics_samples` WHERE team_id = 42 AND timestamp >= "
+	for _, query := range []string{
+		`sum(lag{job="a"} or lag{job="b"})`,
+		`sum(lag{job="a",topic="x"} or lag{job="b",topic="y"})`,
+		`sum(lag{job=~"a.*"} or lag{job="b"})`,
+	} {
+		t.Run(query, func(t *testing.T) {
+			selected := nativeRangeSelectedSeries(t, query)
+			if !strings.Contains(selected, active) {
+				t.Fatalf("series selection does not keep only active series:\n%s", selected)
+			}
+		})
+	}
+}
+
+func TestNativeRangeUnionLimitsWholeUnion(t *testing.T) {
+	// ClickHouse binds `a UNION DISTINCT b LIMIT n` to b alone, so the union
+	// must be one query before the plan appends its LIMIT.
+	selected := nativeRangeSelectedSeries(t, `sum(lag{job=~"a.*"} or lag{job="b"})`)
+	union := strings.Index(selected, "SELECT * FROM (SELECT")
+	limit := strings.LastIndex(selected, " LIMIT 100")
+	if union < 0 || !strings.Contains(selected, " UNION DISTINCT ") || limit < 0 {
+		t.Fatalf("series selection is not one wrapped union:\n%s", selected)
+	}
+	// LIMIT must sit at the wrapping SELECT's nesting depth, not inside an arm.
+	depth := 0
+	for _, r := range selected[union:limit] {
+		switch r {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		}
+	}
+	if depth != 0 {
+		t.Fatalf("LIMIT is not on the wrapped union (depth %d):\n%s", depth, selected)
 	}
 }

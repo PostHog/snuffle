@@ -389,11 +389,6 @@ func (p *nativeRangePlan) rollupSelectors(expr *parser.Call, selectors []*parser
 	if call.name == "default_rollup" || call.name == "last_over_time" {
 		metric = "arrayConcat(" + metric + ", [('__name__', toString(metric_name))])"
 	}
-	if len(selectors) > 1 {
-		// A trailing LIMIT binds to the last SELECT of a UNION, not to the whole
-		// union, so cap the combined selection.
-		selected = "SELECT * FROM (" + selected + ")"
-	}
 	selected = p.add("SELECT id, arraySort(" + metric + ") AS metric FROM (" + selected + fmt.Sprintf(" LIMIT %d", p.cfg.MaxSeries) + ")")
 	p.checks = append(p.checks, fmt.Sprintf("SELECT '' AS labels, toInt64(0) AS ts, toFloat64(0) AS value, toUInt8(2) AS status FROM %s HAVING count() >= %d", selected, p.cfg.MaxSeries))
 	where := sampleBaseFilters(p.cfg, sampleMatchers, mint, maxt)
