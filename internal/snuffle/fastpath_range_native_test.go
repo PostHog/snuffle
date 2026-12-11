@@ -74,19 +74,12 @@ func TestNativeRangeUnionMergesEquivalentBranches(t *testing.T) {
 }
 
 func TestNativeRangeUnionSelectsEveryBranchOnce(t *testing.T) {
-	sql, ok := nativeRangeTestPlan(t, `max by (topic, group) (lag{topic="a",group="x"} or lag{topic="b",group="y"})`)
-	if !ok {
-		t.Fatal("not planned")
-	}
-	for _, want := range []string{"'topic', 'a'", "'group', 'x'", "'topic', 'b'", "'group', 'y'", "metric_name = 'lag'"} {
-		if !strings.Contains(sql, want) {
-			t.Fatalf("plan lacks %s:\n%s", want, sql)
-		}
-	}
-	// The series selection must keep each branch's matchers paired: a series
-	// with topic="a" and group="y" matches neither branch.
-	if !strings.Contains(sql, "groupBitOr(mr.match_bit) = full_mask") {
-		t.Fatalf("plan does not require a branch's complete matcher set:\n%s", sql)
+	selected := nativeRangeSelectedSeries(t, `max by (topic, group) (lag{topic="a",group="x"} or lag{topic="b",group="y"})`)
+	// Each branch keeps its matchers paired: a series with topic="a" and
+	// group="y" matches neither branch.
+	want := "WHERE (JSONExtractString(series_labels_json, 'topic') = 'a' AND JSONExtractString(series_labels_json, 'group') = 'x') OR (JSONExtractString(series_labels_json, 'topic') = 'b' AND JSONExtractString(series_labels_json, 'group') = 'y')"
+	if !strings.Contains(selected, want) || !strings.Contains(selected, "metric_name = 'lag'") {
+		t.Fatalf("series selection does not match each branch's matcher set:\n%s", selected)
 	}
 }
 
@@ -149,26 +142,39 @@ func TestNativeRangeUnionCountsOnlyActiveSeries(t *testing.T) {
 	}
 }
 
-func TestNativeRangeUnionLimitsWholeUnion(t *testing.T) {
-	// ClickHouse binds `a UNION DISTINCT b LIMIT n` to b alone, so the union
-	// must be one query before the plan appends its LIMIT.
+func TestNativeRangeSelectionRunsOnce(t *testing.T) {
+	// The samples filter, the label join and the checks all read the series
+	// selection, and the series limit applies to all of its branches.
 	selected := nativeRangeSelectedSeries(t, `sum(lag{job=~"a.*"} or lag{job="b"})`)
-	union := strings.Index(selected, "SELECT * FROM (SELECT")
-	limit := strings.LastIndex(selected, " LIMIT 100")
-	if union < 0 || !strings.Contains(selected, " UNION DISTINCT ") || limit < 0 {
-		t.Fatalf("series selection is not one wrapped union:\n%s", selected)
+	if !strings.HasPrefix(selected, "native_range_0 AS MATERIALIZED (") || strings.Contains(selected, " UNION DISTINCT ") {
+		t.Fatalf("series selection is not one materialized query:\n%s", selected)
 	}
-	// LIMIT must sit at the wrapping SELECT's nesting depth, not inside an arm.
-	depth := 0
-	for _, r := range selected[union:limit] {
-		switch r {
-		case '(':
-			depth++
-		case ')':
-			depth--
-		}
+	if !strings.HasSuffix(selected, " LIMIT 100))") {
+		t.Fatalf("series limit is not on the whole selection:\n%s", selected)
 	}
-	if depth != 0 {
-		t.Fatalf("LIMIT is not on the wrapped union (depth %d):\n%s", depth, selected)
+}
+
+func TestNativeRangeSingleSelectorKeepsLabelSelection(t *testing.T) {
+	// The active-series scan reads every sample of the metric in the window.
+	// A single selector must resolve its series from the series table, whose
+	// label matchers keep that read to the matching series.
+	sql, ok := nativeRangeTestPlan(t, `sum(rate(lag{job="a"}[1m]))`)
+	if !ok {
+		t.Fatal("not planned")
+	}
+	if strings.Contains(sql, "GROUP BY id) WHERE") {
+		t.Fatalf("single selector starts from the active-series scan:\n%s", sql)
+	}
+	if !strings.Contains(sql, "`test`.`metrics_series`") {
+		t.Fatalf("single selector does not read the series table:\n%s", sql)
+	}
+}
+
+func TestNativeRangePlainCTEsDoNotMaterialize(t *testing.T) {
+	// Servers without materialized CTEs get a plan that has none.
+	p := nativeRangePlan{plainCTEs: true}
+	name := p.addMaterialized("SELECT 1")
+	if got := strings.Join(p.ctes, ","); strings.Contains(got, "MATERIALIZED") || got != name+" AS (SELECT 1)" {
+		t.Fatalf("plain plan materializes: %s", got)
 	}
 }

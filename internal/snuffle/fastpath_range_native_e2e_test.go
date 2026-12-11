@@ -58,7 +58,7 @@ func TestNativeRangePushdownMatchesEngine(t *testing.T) {
 	defer api.Close()
 	base := int64(1_700_000_000_000)
 	req := &prompb.WriteRequest{}
-	for series := 0; series < 7; series++ {
+	for series := 0; series < 9; series++ {
 		row := prompb.TimeSeries{Labels: []prompb.Label{{Name: "__name__", Value: "native_counter"}, {Name: "job", Value: "api"}, {Name: "instance", Value: strconv.Itoa(series)}, {Name: "group", Value: strconv.Itoa(series % 2)}}}
 		for i := 0; i < 60; i++ {
 			if series == 1 && i > 12 && i < 30 {
@@ -70,7 +70,24 @@ func TestNativeRangePushdownMatchesEngine(t *testing.T) {
 			if series == 6 && i != 5 {
 				continue
 			}
+			if series == 7 && i > 14 {
+				continue
+			}
+			if series == 8 && i > 20 {
+				continue
+			}
 			ts := base + int64(i)*30_000
+			if series == 7 {
+				// A 2m interval then a 2s burst: the step's window comes from
+				// the 2m intervals before the burst, so the last sample lasts
+				// past the next step.
+				ts = base + int64(min(i, 11))*120_000 + int64(max(i-11, 0))*2_000
+			}
+			if series == 8 {
+				// A 5s burst then two 5m intervals: steps whose matrix has
+				// dropped the burst take a 5m window from the last intervals.
+				ts = base + 300_000 + int64(min(i, 18))*5_000 + int64(max(i-18, 0))*300_000
+			}
 			if series == 5 {
 				ts = base + 4*60_000 + int64(i)*2_000
 			}
@@ -129,7 +146,7 @@ func TestNativeRangePushdownMatchesEngine(t *testing.T) {
 	}
 	queries = append(queries, "sum("+strings.Join(branches, " or ")+")")
 	start, end := time.UnixMilli(base+4*60_000), time.UnixMilli(base+28*60_000)
-	for _, step := range []time.Duration{time.Minute, 45 * time.Second} {
+	for _, step := range []time.Duration{time.Minute, 45 * time.Second, 15 * time.Second} {
 		for _, query := range queries {
 			t.Run(query+"/"+step.String(), func(t *testing.T) {
 				params := url.Values{"query": {query}, "start": {strconv.FormatFloat(float64(start.UnixMilli())/1000, 'f', -1, 64)}, "end": {strconv.FormatFloat(float64(end.UnixMilli())/1000, 'f', -1, 64)}, "step": {step.String()}}

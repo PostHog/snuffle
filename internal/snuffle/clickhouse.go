@@ -313,6 +313,7 @@ var clickHouseBusyBackoff = []time.Duration{50 * time.Millisecond, 200 * time.Mi
 const (
 	clickHouseTooManySimultaneousQueries = 202
 	clickHouseUnknownSetting             = 115
+	clickHouseSyntaxError                = 62
 )
 
 // ClickHouse error codes for a query that used more memory or time than its
