@@ -121,12 +121,12 @@ func rangeTestSQL(t *testing.T, query string, step time.Duration) string {
 		t.Fatalf("%s: aggregate not supported", query)
 	}
 	start := int64(1_700_000_000_000)
-	plan := newPostHogQueryPlan(cfg, call.selector.LabelMatchers, aggregate.Grouping, start-call.matrix, start+3_600_000, len(aggregate.Grouping) > 0)
-	sum := aggregate.Op == parser.SUM && call.windowTotal()
-	return rangeRollupSQL(cfg, plan, call, start, start, 61, aggSQL, sum)
+	plan := newPostHogQueryPlanWithHistory(cfg, call.selector.LabelMatchers, aggregate.Grouping, start-call.matrix, start-call.matrix-call.intervalHistory(), start+3_600_000, len(aggregate.Grouping) > 0)
+	keepNaN := aggregate.Op == parser.SUM && call.windowTotal()
+	return rangeRollupSQL(cfg, plan, call, start, start, 61, aggSQL, keepNaN)
 }
 
-func TestRangeRollupSQLSumsIncreaseContributionsDirectly(t *testing.T) {
+func TestRangeRollupSQLSumsIncreaseFromRunningSums(t *testing.T) {
 	sql := rangeTestSQL(t, `sum(increase(http_requests_total[1m])) by (code)`, time.Minute)
 	for _, want := range []string{
 		"WITH selected_series AS (",
@@ -135,22 +135,27 @@ func TestRangeRollupSQLSumsIncreaseContributionsDirectly(t *testing.T) {
 		"metric_name = 'http_requests_total'",
 		"reinterpretAsUInt64(p.2) != 9218868437227405314",
 		"arraySort(x -> x.1, groupArrayArray(pts_part)) AS pts",
-		"quantileExactInclusiveOrDefault(0.6)",
-		"toInt64(60000) AS window_ms",
-		"ARRAY JOIN range(step_lo, step_hi) AS idx",
-		"least(toInt64(ceil((ts - 1700000000000 + window_ms) / 60000)) + 1, 62)",
-		"if(v >= p_v, v - p_v, if((p_v - v) * 8 < p_v, 0, v)) AS c_diff",
-		"toUInt8(p_ts > t_i - 360000) AS has_prev",
-		"sum(contribution) AS value",
-		"INNER JOIN selected_series USING series_id",
-		"GROUP BY `__group_0`, idx ORDER BY `__group_0`, idx",
-		"SETTINGS short_circuit_function_evaluation = 'disable', max_threads = 4",
+		"toFloat64(if(v >= pv, v - pv, if((pv - v) * 8 < pv, 0, v)))",
+		// The window starts one window before each step.
+		"ceil((ts - 1699999940000) / 60000)",
+		// The previous sample must be inside the matrix. Without it the first
+		// sample of the window starts from the zero baseline.
+		"arrayMap((k, F) -> toUInt8(F.1 >= 1 AND F.2 > (1700000000000 + (toInt64(k) - 1) * 60000) - 360000), range(1, 62), lo) AS has_prev",
+		// The window sum starts at the first sample with a previous sample and at the second sample without one.
+		"arrayReduceInRanges('sum', arrayMap((H, F, p) -> (toUInt32(F.1 + 2 - p), toUInt32(if(H.1 > F.1, H.1 - F.1 - 1 + p, 0))), hi, lo, has_prev), diffs) AS window_sums",
+		"arrayMap((k, H, F, p, s) -> if(H.1 <= F.1, NULL, if(p, s, s + F.3)), range(1, 62), hi, lo, has_prev, window_sums)",
+		"ARRAY JOIN r AS step_value, arrayEnumerate(r) AS idx WHERE isNotNull(step_value)",
+		"sum(rollup_value) AS value",
+		"INNER JOIN selected_series USING series_id GROUP BY `__group_0`, idx ORDER BY `__group_0`, idx",
+		"SETTINGS short_circuit_function_evaluation = 'disable', max_threads = 4, max_block_size = 15151",
 	} {
 		if !strings.Contains(sql, want) {
 			t.Fatalf("SQL does not contain %q:\n%s", want, sql)
 		}
 	}
-	for _, notWant := range []string{"rollup_value", "max_prev)", "HAVING isNotNull"} {
+	// increase does not use the sample interval, a sum of it keeps a NaN
+	// sample, and no stage has a row for each sample and step.
+	for _, notWant := range []string{"sample_window", "quantileExactInclusiveOrDefault", "isNaN(x)", "ARRAY JOIN range(", "arrayCumSum"} {
 		if strings.Contains(sql, notWant) {
 			t.Fatalf("SQL contains %q:\n%s", notWant, sql)
 		}
@@ -160,9 +165,21 @@ func TestRangeRollupSQLSumsIncreaseContributionsDirectly(t *testing.T) {
 func TestRangeRollupSQLRatePerSeries(t *testing.T) {
 	sql := rangeTestSQL(t, `max(rate(http_requests_total{job="api"}[5m])) by (code)`, time.Minute)
 	for _, want := range []string{
-		"toUInt8(p_ts > t_i - 600000 AND p_ts > t_i - window_ms - max_prev) AS has_prev",
-		"if(count() + max(first_has_prev) < 2 OR sum(gap_contribution) <= 0, NULL, sum(contribution) / (sum(gap_contribution) / 1000)) AS rollup_value",
-		"GROUP BY series_id, idx HAVING isNotNull(rollup_value) AND NOT isNaN(rollup_value)",
+		// Series are selected from the matrix. Samples reach back one more
+		// window, so the first sample in each window has its interval estimate.
+		"time_bucket >= toStartOfHour(fromUnixTimestamp64Milli(1699999400000, 'UTC'))",
+		"p.1 >= 1699999100000 AND",
+		// Only a sample after a gap above the smallest max_prev gets an estimate.
+		"multiIf(arrayMin(arrayPopFront(arrayDifference(tss))) <= 2000, 6000, arrayMin(arrayPopFront(arrayDifference(tss))) <= 4000, 8000, ",
+		"arrayMap(gap -> gap > min_window, arrayDifference(tss)) AS estimated",
+		"arrayWithConstant(not_read, toInt64(300000))",
+		// hi is on the step grid and lo on the grid of the window starts.
+		"ceil((ts - 1700000000000) / 60000)",
+		"ceil((ts - 1699999700000) / 60000)",
+		"arrayShiftLeft(sample_window, 1)",
+		"toUInt8(F.1 >= 1 AND F.2 > (1700000000000 + (toInt64(k) - 1) * 60000) - 600000 AND F.2 > (1700000000000 + (toInt64(k) - 1) * 60000) - 300000 - F.4)",
+		"arrayMap((k, H, F, p, s) -> if(H.1 <= F.1, NULL, if(p, if(H.2 - F.2 <= 0, NULL, s / ((H.2 - F.2) / 1000)), if(H.1 - F.1 < 2 OR H.2 - F.3 <= 0, NULL, s / ((H.2 - F.3) / 1000)))), ",
+		"arrayMap(x -> if(isNaN(x), NULL, x), ",
 		"max(rollup_value) AS value",
 	} {
 		if !strings.Contains(sql, want) {
@@ -177,9 +194,20 @@ func TestRangeRollupSQLRatePerSeries(t *testing.T) {
 func TestRangeRollupSQLSelectorKeepsStaleMarkersAndAutoWindow(t *testing.T) {
 	sql := rangeTestSQL(t, `avg(http_requests_total)`, 30*time.Second)
 	for _, want := range []string{
-		"toInt64(least(greatest(30000, max_prev), 300000)) AS window_ms",
-		"least(330000, ifNull(next_ts - ts, 330000))",
-		"any(if(t_i - ts < window_ms AND reinterpretAsUInt64(v) != 9218868437227405314, v, NULL)) AS rollup_value",
+		// Each sample estimates its interval from the samples in the matrix before it.
+		"(p1 > p0 - 630000) + (p2 > p0 - 630000)",
+		"(p20 > p0 - 630000)",
+		// The matrix (step and two lookbacks) plus the span of a sample (step and one lookback).
+		"p.1 >= 1699999040000 AND",
+		"arrayShiftRight(read_tss, 20)",
+		// A sample gets an estimate when a step is at least one step after it and before the next sample.
+		"arrayMap((ts, next_ts) -> 1700000000000 + toInt64(ceil((ts + 30000 - 1700000000000) / 30000)) * 30000 < next_ts, tss, arrayShiftLeft(tss, 1, toInt64(9223372036854775807))) AS estimated",
+		"greatest(toInt64(arrayFirstIndex(e -> e, estimated)) - 21, 0)) AS not_read",
+		"arrayReduceInRanges('quantileExactInclusiveOrDefault(0.6)', arrayMap((i, c) -> (toUInt32(i - least(c, i - 1) + 1), toUInt32(least(c, i - 1))), arrayEnumerate(read_tss), interval_counts), arrayDifference(read_tss))",
+		"arrayMap((e, gap) -> if(e, toInt64(least(greatest(30000, least(if(gap <= 0, toInt64(30000), ",
+		"toInt64(30000)), read_estimated, sample_gaps)",
+		// The latest sample applies for the span, within its own window, unless it is a stale marker.
+		"arrayMap((k, H) -> if(H.1 >= 1 AND (1700000000000 + (toInt64(k) - 1) * 30000) - H.2 < 330000 AND (1700000000000 + (toInt64(k) - 1) * 30000) - H.2 < H.4 AND reinterpretAsUInt64(H.3) != 9218868437227405314, H.3, NULL), range(1, 62), hi)",
 		"avg(rollup_value) AS value",
 	} {
 		if !strings.Contains(sql, want) {
@@ -194,15 +222,61 @@ func TestRangeRollupSQLSelectorKeepsStaleMarkersAndAutoWindow(t *testing.T) {
 	}
 }
 
-func TestRangeRollupValueSQLPerFunction(t *testing.T) {
-	if got := rangeRollupValueSQL("increase"); got != "sum(contribution)" {
-		t.Fatalf("increase = %q", got)
+func TestRangeGridSQLRepeatsEachSampleToTheNextSample(t *testing.T) {
+	got := rangeGridSQL(1000, 60, 5, []rangeGridField{{"arrayEnumerate(tss)", "toUInt32(0)"}, {"vs", "toFloat64(0)"}})
+	first := "arrayMap(ts -> toUInt32(least(greatest(toInt64(ceil((ts - 1000) / 60)) + 1, 1), 6)), tss)"
+	want := "arrayConcat(arrayWithConstant(if(empty(tss), 5, " + first + "[1] - 1), (toUInt32(0), toFloat64(0))), " +
+		"arrayFlatten(arrayMap((from_pos, to_pos, f0, f1) -> arrayWithConstant(to_pos - from_pos, (f0, f1)), " +
+		first + ", arrayShiftLeft(" + first + ", 1, toUInt32(6)), arrayEnumerate(tss), vs)))"
+	if got != want {
+		t.Fatalf("grid SQL:\n got %s\nwant %s", got, want)
 	}
-	if got := rangeRollupValueSQL("irate"); !strings.Contains(got, "argMax(c_diff, ts) / (argMax(gap, ts) / 1000)") {
-		t.Fatalf("irate = %q", got)
+	// A single field is repeated, so that the element is a tuple.
+	if got := rangeGridSQL(1000, 60, 5, []rangeGridField{{"arrayEnumerate(tss)", "toUInt32(0)"}}); !strings.Contains(got, "(from_pos, to_pos, f0, f1) -> arrayWithConstant(to_pos - from_pos, (f0, f1))") || !strings.Contains(got, "arrayEnumerate(tss), arrayEnumerate(tss))))") {
+		t.Fatalf("single-field grid SQL: %s", got)
 	}
-	if got := rangeRollupValueSQL("idelta"); got != "if(count() >= 2 OR max(first_has_prev) = 1, argMax(c_diff, ts), argMax(v, ts))" {
-		t.Fatalf("idelta = %q", got)
+}
+
+func TestRangeRollupSQLPerFunctionValue(t *testing.T) {
+	step := "(1700000000000 + (toInt64(k) - 1) * 60000)"
+	usesPrev := "(H.1 - F.1 >= 2 OR (F.1 >= 1 AND F.2 > " + step + " - 600000 AND F.2 > " + step + " - 300000 - F.3))"
+	for query, want := range map[string]string{
+		`sum(irate(http_requests_total[5m]))`:  "if(" + usesPrev + " AND H.1 >= 2 AND H.2 - H.4 > 0, H.3 / ((H.2 - H.4) / 1000), NULL)",
+		`sum(idelta(http_requests_total[5m]))`: "if(" + usesPrev + ", H.3, H.5)",
+		`sum(delta(http_requests_total[5m]))`:  "toUInt8(F.1 >= 1 AND F.2 > " + step + " - 600000)",
+	} {
+		if sql := rangeTestSQL(t, query, time.Minute); !strings.Contains(sql, want) {
+			t.Fatalf("%s: SQL does not contain %q:\n%s", query, want, sql)
+		}
+	}
+	// delta removes no counter reset, and no rollup keeps a running sum over the series.
+	if sql := rangeTestSQL(t, `sum(delta(http_requests_total[5m]))`, time.Minute); !strings.Contains(sql, "toFloat64(v - pv)") || strings.Contains(sql, "arrayCumSum") {
+		t.Fatalf("delta must add the plain differences of each window:\n%s", sql)
+	}
+}
+
+func TestRangeRollupBlockRows(t *testing.T) {
+	for _, tc := range []struct{ points, rangeMillis, want int64 }{
+		{1, 0, 65409},
+		{61, 3_960_000, 15151},
+		{1440, 86_400_000, 694},
+		{11000, 0, 363},
+		{100000, 0, 64},
+	} {
+		if got := rangeRollupBlockRows(tc.points, tc.rangeMillis); got != tc.want {
+			t.Fatalf("%d points over %d ms = %d rows, want %d", tc.points, tc.rangeMillis, got, tc.want)
+		}
+	}
+}
+
+// The margin of an interval just above a threshold is below the margin of the
+// threshold, so the floor must not exceed it.
+func TestMetricsQLSampleIntervalMarginFloorSQLThresholds(t *testing.T) {
+	sql := metricsQLSampleIntervalMarginFloorSQL("i")
+	for _, want := range []string{"least(multiIf(i <= 2000, i * 5,", "multiIf(i <= 2000, 6000, i <= 4000, 8000, i <= 8000, 12000, i <= 16000, 20000, i <= 32000, 36000, "} {
+		if !strings.Contains(sql, want) {
+			t.Fatalf("margin floor SQL %q lacks %q", sql, want)
+		}
 	}
 }
 
