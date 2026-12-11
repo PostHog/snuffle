@@ -116,3 +116,18 @@ func TestNativeRangeUnionKeepsBranchesThatDiffer(t *testing.T) {
 		})
 	}
 }
+
+// A trailing LIMIT binds to the last SELECT of a UNION, so a merged union
+// that selects series per branch must wrap the union before limiting it.
+func TestNativeRangeUnionCapsCombinedSeries(t *testing.T) {
+	sql, ok := nativeRangeTestPlan(t, `max(lag{topic=~"a.*"} or lag{topic="b"})`)
+	if !ok {
+		t.Fatal("not planned")
+	}
+	if !strings.Contains(sql, " UNION DISTINCT ") {
+		t.Fatalf("plan does not union per-branch selections:\n%s", sql)
+	}
+	if !strings.Contains(sql, "FROM (SELECT * FROM (") || !strings.Contains(sql, ") LIMIT 100)") {
+		t.Fatalf("series limit does not cover the whole union:\n%s", sql)
+	}
+}
