@@ -450,12 +450,12 @@ func rangeRollupSQL(cfg Config, plan *postHogQueryPlan, call rangeRollupCall, ev
 // withRangePushdownSettings adds the ClickHouse query settings.
 // ClickHouse can evaluate the expression tree of each lazy `if` branch more than once.
 // This behavior made these queries several times slower.
-func withRangePushdownSettings(sql string, maxThreads int) string {
-	settings := "short_circuit_function_evaluation = 'disable'"
+func withRangePushdownSettings(sql string, maxThreads int, extra ...string) string {
+	settings := append([]string{"short_circuit_function_evaluation = 'disable'"}, extra...)
 	if maxThreads > 0 {
-		settings += ", max_threads = " + strconv.Itoa(maxThreads)
+		settings = append(settings, "max_threads = "+strconv.Itoa(maxThreads))
 	}
-	return sql + " SETTINGS " + settings
+	return sql + " SETTINGS " + strings.Join(settings, ", ")
 }
 
 // rangeRollupValueSQL returns one function value for each series and step.
