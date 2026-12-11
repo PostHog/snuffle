@@ -1553,15 +1553,16 @@ func selectedSeriesUnionSQL(cfg Config, selectors []*parser.VectorSelector, wind
 	if len(selectors) == 0 || len(selectors) != len(windows) {
 		return "", false
 	}
-	if len(selectors) > 1 {
-		mint, maxt := windows[0].mint, windows[0].maxt
-		for _, window := range windows[1:] {
-			mint = min(mint, window.mint)
-			maxt = max(maxt, window.maxt)
-		}
-		if sql, ok := selectedSeriesExactMatcherUnionSQL(cfg, selectors, selectParts, mint, maxt); ok {
-			return sql, true
-		}
+	if len(selectors) == 1 {
+		return selectedSeriesSQL(cfg, selectors[0].LabelMatchers, windows[0].mint, windows[0].maxt, selectParts)
+	}
+	mint, maxt := windows[0].mint, windows[0].maxt
+	for _, window := range windows[1:] {
+		mint = min(mint, window.mint)
+		maxt = max(maxt, window.maxt)
+	}
+	if sql, ok := selectedSeriesExactMatcherUnionSQL(cfg, selectors, selectParts, mint, maxt); ok {
+		return sql, true
 	}
 
 	selectedParts := make([]string, 0, len(selectors))
@@ -1572,10 +1573,15 @@ func selectedSeriesUnionSQL(cfg Config, selectors []*parser.VectorSelector, wind
 		}
 		selectedParts = append(selectedParts, selectedSeries)
 	}
-	if len(selectedParts) == 1 {
-		return selectedParts[0], true
+	// One outer query, so a caller's LIMIT or WHERE applies to the whole
+	// union rather than its last arm. Like the exact-matcher union, it keeps
+	// only series active in the window, so series without samples there do
+	// not count toward a caller's series limit.
+	union := "SELECT * FROM (" + strings.Join(selectedParts, " UNION DISTINCT ") + ")"
+	if active, ok := activeSeriesIDsForMetricsSQL(cfg, exactMetricNamesForSelectors(selectors), mint, maxt); ok {
+		union += " WHERE id IN (" + active + ")"
 	}
-	return strings.Join(selectedParts, " UNION DISTINCT "), true
+	return union, true
 }
 
 type exactLabelMatcher struct {
@@ -1668,7 +1674,7 @@ func exactSelectorMatcherSetFor(matchers []*labels.Matcher) (exactSelectorMatche
 }
 
 func exactMatcherUnionIDsSQL(cfg Config, sets []exactSelectorMatcherSet, mint, maxt int64) string {
-	if sql, ok := singleExactLabelUnionIDsSQL(cfg, sets); ok {
+	if sql, ok := singleExactLabelUnionIDsSQL(cfg, sets, mint, maxt); ok {
 		return sql
 	}
 	return "SELECT id FROM (" + exactMatcherUnionBranchIDsSQL(cfg, sets, mint, maxt) + ") GROUP BY id"
@@ -1733,7 +1739,7 @@ func fullBranchMask(matchers int) uint64 {
 	return uint64(1)<<uint(matchers) - 1
 }
 
-func singleExactLabelUnionIDsSQL(cfg Config, sets []exactSelectorMatcherSet) (string, bool) {
+func singleExactLabelUnionIDsSQL(cfg Config, sets []exactSelectorMatcherSet, mint, maxt int64) (string, bool) {
 	if len(sets) == 0 {
 		return "", false
 	}
@@ -1763,6 +1769,9 @@ func singleExactLabelUnionIDsSQL(cfg Config, sets []exactSelectorMatcherSet) (st
 		"metric_name = " + sqlString(metric),
 		"label_name = " + sqlString(labelName),
 		inCondition("label_value", values),
+	}
+	if active, ok := activeSeriesIDsForMetricsSQL(cfg, []string{metric}, mint, maxt); ok {
+		where = append(where, "id IN ("+active+")")
 	}
 	return fmt.Sprintf(
 		"SELECT id FROM %s WHERE %s GROUP BY id",
