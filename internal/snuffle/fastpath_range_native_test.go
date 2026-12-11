@@ -153,3 +153,28 @@ func TestNativeRangeSelectionRunsOnce(t *testing.T) {
 		t.Fatalf("series limit is not on the whole selection:\n%s", selected)
 	}
 }
+
+func TestNativeRangeSingleSelectorKeepsLabelSelection(t *testing.T) {
+	// The active-series scan reads every sample of the metric in the window.
+	// A single selector must resolve its series from the series table, whose
+	// label matchers keep that read to the matching series.
+	sql, ok := nativeRangeTestPlan(t, `sum(rate(lag{job="a"}[1m]))`)
+	if !ok {
+		t.Fatal("not planned")
+	}
+	if strings.Contains(sql, "GROUP BY id) WHERE") {
+		t.Fatalf("single selector starts from the active-series scan:\n%s", sql)
+	}
+	if !strings.Contains(sql, "`test`.`metrics_series`") {
+		t.Fatalf("single selector does not read the series table:\n%s", sql)
+	}
+}
+
+func TestNativeRangePlainCTEsDoNotMaterialize(t *testing.T) {
+	// Servers without materialized CTEs get a plan that has none.
+	p := nativeRangePlan{plainCTEs: true}
+	name := p.addMaterialized("SELECT 1")
+	if got := strings.Join(p.ctes, ","); strings.Contains(got, "MATERIALIZED") || got != name+" AS (SELECT 1)" {
+		t.Fatalf("plain plan materializes: %s", got)
+	}
+}

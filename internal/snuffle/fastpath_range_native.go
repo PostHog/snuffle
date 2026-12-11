@@ -3,12 +3,14 @@ package snuffle
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
 )
@@ -21,6 +23,8 @@ type nativeRangePlan struct {
 	cfg              Config
 	start, end, step int64
 	ctes, checks     []string
+	// plainCTEs plans without MATERIALIZED CTEs, for servers that reject them.
+	plainCTEs bool
 }
 
 func (p *nativeRangePlan) add(sql string) string {
@@ -32,6 +36,9 @@ func (p *nativeRangePlan) add(sql string) string {
 // addMaterialized adds a CTE that ClickHouse evaluates once, however many
 // times the plan reads it, rather than inlining it at every reference.
 func (p *nativeRangePlan) addMaterialized(sql string) string {
+	if p.plainCTEs {
+		return p.add(sql)
+	}
 	name := fmt.Sprintf("native_range_%d", len(p.ctes))
 	p.ctes = append(p.ctes, name+" AS MATERIALIZED ("+sql+")")
 	return name
@@ -102,7 +109,19 @@ func labelsJSONMatcherCondition(column string, m *labels.Matcher) string {
 	}
 }
 
+// tryNativeRangeGroups plans with materialized CTEs. A server that predates
+// them rejects the statement while parsing it (UNKNOWN_SETTING or a syntax
+// error), so the plan is rerun once with plain CTEs and without the setting.
 func (s *Server) tryNativeRangeGroups(ctx context.Context, prepared metricsQLQuery, start, end time.Time, step time.Duration) ([]rangeAggregateGroup, bool, error) {
+	groups, ok, err := s.tryNativeRangeGroupsPlan(ctx, prepared, start, end, step, false)
+	var exception *clickhouse.Exception
+	if err != nil && errors.As(err, &exception) && (exception.Code == clickHouseUnknownSetting || exception.Code == clickHouseSyntaxError) {
+		return s.tryNativeRangeGroupsPlan(ctx, prepared, start, end, step, true)
+	}
+	return groups, ok, err
+}
+
+func (s *Server) tryNativeRangeGroupsPlan(ctx context.Context, prepared metricsQLQuery, start, end time.Time, step time.Duration, plainCTEs bool) ([]rangeAggregateGroup, bool, error) {
 	if step.Milliseconds() <= 0 || end.Before(start) || (end.UnixMilli()-start.UnixMilli())/step.Milliseconds()+1 > maxRangePushdownPoints {
 		return nil, false, nil
 	}
@@ -110,7 +129,7 @@ func (s *Server) tryNativeRangeGroups(ctx context.Context, prepared metricsQLQue
 	if err != nil {
 		return nil, false, nil
 	}
-	p := nativeRangePlan{cfg: s.cfg, start: start.UnixMilli(), end: end.UnixMilli(), step: step.Milliseconds()}
+	p := nativeRangePlan{cfg: s.cfg, start: start.UnixMilli(), end: end.UnixMilli(), step: step.Milliseconds(), plainCTEs: plainCTEs}
 	subquery, offset := parseRangeOffsetSubquery(expr, step, s.cfg.LookbackDelta)
 	if offset {
 		p.end -= subquery.offset
@@ -130,7 +149,11 @@ func (s *Server) tryNativeRangeGroups(ctx context.Context, prepared metricsQLQue
 		sql += " UNION ALL " + check
 	}
 	sql = "WITH " + strings.Join(p.ctes, ", ") + " SELECT * FROM (" + sql + ") ORDER BY labels, ts"
-	sql = withRangePushdownSettings(sql, s.cfg.RangeQueryThreads, nativeRangeSettings)
+	if plainCTEs {
+		sql = withRangePushdownSettings(sql, s.cfg.RangeQueryThreads)
+	} else {
+		sql = withRangePushdownSettings(sql, s.cfg.RangeQueryThreads, nativeRangeSettings)
+	}
 	var groups []rangeAggregateGroup
 	lastKey := ""
 	histograms := false
@@ -527,7 +550,10 @@ func (p *nativeRangePlan) rollupSeries(expr *parser.Call, selectors []*parser.Ve
 		matcherSets[i] = selector.LabelMatchers
 	}
 	var selected string
-	if metricName := exactMetricName(call.selector.LabelMatchers); metricName != "" {
+	// The active-series scan reads every sample of the metric in the window, so
+	// it only pays off for a union of selectors, where most series match. A
+	// single selector keeps the series-table selection, which prunes by label.
+	if metricName := exactMetricName(call.selector.LabelMatchers); metricName != "" && len(selectors) > 1 {
 		selected, ok = activeSeriesSelectionSQL(p.cfg, metricName, matcherSets, mint, maxt)
 	} else {
 		ok = false
