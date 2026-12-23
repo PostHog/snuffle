@@ -1151,7 +1151,9 @@ func parseLokiProtoEntry(data []byte) (lokiProtoEntry, error) {
 			if err != nil {
 				return entry, err
 			}
-			entry.line = string(raw)
+			// The body ngram index splits text by UTF-8 code point, so invalid
+			// bytes would hide the line from indexed `|=` filters.
+			entry.line = strings.ToValidUTF8(string(raw), "\uFFFD")
 		case 3:
 			if wireType != protoWireBytes {
 				return entry, fmt.Errorf("decode loki entry protobuf: metadata has wire type %d", wireType)
