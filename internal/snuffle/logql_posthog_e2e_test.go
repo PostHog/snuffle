@@ -477,7 +477,7 @@ func TestLogQLLineFilterUsesBodyIndex(t *testing.T) {
 		t.Fatalf("stop merges: %v", err)
 	}
 	start := time.Now().UTC().Truncate(time.Hour).Add(-2 * time.Hour)
-	for i, body := range []string{"Upstream Rejected 100%_done", "connection refused", "request handled"} {
+	for i, body := range []string{`Upstream Rejected 100%_done C:\new`, "connection refused", "request handled"} {
 		if err := client.Exec(ctx, fmt.Sprintf(
 			"INSERT INTO logs34 (team_id, original_expiry_timestamp, uuid, timestamp, observed_timestamp, body, service_name) SELECT 42, now() + toIntervalDay(30), toString(%d), toDateTime64(%d, 6, 'UTC'), now(), %s, 'api'",
 			i, start.Unix(), sqlString(body),
@@ -493,6 +493,7 @@ func TestLogQLLineFilterUsesBodyIndex(t *testing.T) {
 	}{
 		{`|= "Upstream Rejected"`, "Parts: 1/3", 1},
 		{`|= "100%_done"`, "Parts: 1/3", 1},
+		{"|= `C:\\new`", "Parts: 1/3", 1},
 		{`|= "Rejected" or "refused"`, "Parts: 2/3", 2},
 		{`|= "upstream rejected"`, "Parts: 1/3", 0},
 	} {

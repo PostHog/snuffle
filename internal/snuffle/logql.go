@@ -1900,7 +1900,7 @@ func logQLMatcherCondition(cfg Config, m logQLLabelMatcher) string {
 
 func logQLLineFilterCondition(f logQLLineFilter) string {
 	if len(f.or) == 0 {
-		return logQLLineFilterOneCondition(f) + logQLBodyIndexHint(f)
+		return logQLLineFilterOneCondition(f)
 	}
 	connector := " OR "
 	if f.op == "!=" || f.op == "!~" || f.op == "!>" {
@@ -1910,50 +1910,16 @@ func logQLLineFilterCondition(f logQLLineFilter) string {
 	for _, alt := range f.or {
 		conditions = append(conditions, logQLLineFilterOneCondition(*alt))
 	}
-	return "(" + strings.Join(conditions, connector) + ")" + logQLBodyIndexHint(f)
+	return "(" + strings.Join(conditions, connector) + ")"
 }
-
-// logQLBodyIndexHint returns an extra AND term that lets ClickHouse skip
-// granules with the ngram index on lower(body), which a filter on body itself
-// cannot use. indexHint is always true for a row, so results do not change.
-// It returns "" when the index cannot narrow the filter: alternatives match any
-// of their values, so one value without a hint leaves every granule possible.
-func logQLBodyIndexHint(f logQLLineFilter) string {
-	alternatives := []logQLLineFilter{f}
-	for _, alt := range f.or {
-		alternatives = append(alternatives, *alt)
-	}
-	conditions := make([]string, 0, len(alternatives))
-	for _, alt := range alternatives {
-		if alt.op != "|=" || utf8.RuneCountInString(alt.value) < logQLBodyIndexNgramSize || !utf8.ValidString(alt.value) {
-			return ""
-		}
-		conditions = append(conditions, "lower(body) LIKE "+sqlString("%"+logQLLikeEscaper.Replace(asciiLower(alt.value))+"%"))
-	}
-	return " AND indexHint(" + strings.Join(conditions, " OR ") + ")"
-}
-
-// logQLBodyIndexNgramSize is the n of the ngrambf_v1 index on lower(body). A
-// shorter value contains no complete ngram.
-const logQLBodyIndexNgramSize = 3
 
 var logQLLikeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-
-// asciiLower matches ClickHouse lower(), which changes only ASCII letters.
-// strings.ToLower would also change other letters and prune matching lines.
-func asciiLower(value string) string {
-	return strings.Map(func(r rune) rune {
-		if r >= 'A' && r <= 'Z' {
-			return r + ('a' - 'A')
-		}
-		return r
-	}, value)
-}
 
 func logQLLineFilterOneCondition(f logQLLineFilter) string {
 	switch f.op {
 	case "|=":
-		return "position(body, " + sqlString(f.value) + ") > 0"
+		// The ngram index is on lower(body), so position(body, ...) alone cannot use it.
+		return "position(body, " + sqlString(f.value) + ") > 0 AND indexHint(lower(body) LIKE lower(" + sqlString("%"+logQLLikeEscaper.Replace(f.value)+"%") + "))"
 	case "!=":
 		return "position(body, " + sqlString(f.value) + ") = 0"
 	case "|~":

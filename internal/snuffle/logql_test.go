@@ -736,7 +736,7 @@ func TestLogQLLineFilterAlternativesSQL(t *testing.T) {
 		query string
 		want  string
 	}{
-		{`{app="api"} |= "a" or "b"`, "(position(body, 'a') > 0 OR position(body, 'b') > 0)"},
+		{`{app="api"} |= "a" or "b"`, "(position(body, 'a') > 0 AND indexHint(lower(body) LIKE lower('%a%')) OR position(body, 'b') > 0 AND indexHint(lower(body) LIKE lower('%b%')))"},
 		{`{app="api"} != "a" or "b"`, "(position(body, 'a') = 0 AND position(body, 'b') = 0)"},
 	} {
 		selector, err := parseLogQLSelector(tt.query)
@@ -755,7 +755,7 @@ func TestLogQLLineFilterAlternativesSQL(t *testing.T) {
 	if !ok {
 		t.Fatal("line filter alternatives were not pushed to SQL")
 	}
-	if sql := strings.Join(plan.selectorFilters, " "); !strings.Contains(sql, "(position(body, 'a') > 0 OR position(body, 'b') > 0)") {
+	if sql := strings.Join(plan.selectorFilters, " "); !strings.Contains(sql, "(position(body, 'a') > 0 AND indexHint(lower(body) LIKE lower('%a%')) OR position(body, 'b') > 0 AND indexHint(lower(body) LIKE lower('%b%')))") {
 		t.Fatalf("metric SQL %s lacks the alternatives", sql)
 	}
 
@@ -778,31 +778,6 @@ func TestParseLogQLRejectsDanglingLineFilterOr(t *testing.T) {
 		if _, err := parseLogQL(query); err == nil {
 			t.Errorf("parseLogQL accepted %q", query)
 		}
-	}
-}
-
-func TestLogQLLineFilterConditionHintsBodyIndex(t *testing.T) {
-	for _, tt := range []struct {
-		name  string
-		query string
-		want  string
-	}{
-		{"lowercases ASCII only, as ClickHouse lower does", `|= "Échec Paiement"`, `position(body, 'Échec Paiement') > 0 AND indexHint(lower(body) LIKE '%Échec paiement%')`},
-		{"escapes LIKE wildcards", "|= `100%_a\\b`", `position(body, '100%_a\\b') > 0 AND indexHint(lower(body) LIKE '%100\\%\\_a\\\\b%')`},
-		{"hints every alternative", `|= "timeout" or "refused"`, `(position(body, 'timeout') > 0 OR position(body, 'refused') > 0) AND indexHint(lower(body) LIKE '%timeout%' OR lower(body) LIKE '%refused%')`},
-		{"no hint when an alternative is too short", `|= "timeout" or "ab"`, `(position(body, 'timeout') > 0 OR position(body, 'ab') > 0)`},
-		{"no hint for a negative filter", `!= "timeout"`, `position(body, 'timeout') = 0`},
-		{"no hint for a regex", `|~ "time.*out"`, `match(body, 'time.*out')`},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			selector, err := parseLogQLSelector(`{app="api"} ` + tt.query)
-			if err != nil {
-				t.Fatalf("parseLogQLSelector returned error: %v", err)
-			}
-			if got := logQLLineFilterCondition(*selector.stages[0].lineFilter); got != tt.want {
-				t.Fatalf("condition = %s\nwant        %s", got, tt.want)
-			}
-		})
 	}
 }
 
