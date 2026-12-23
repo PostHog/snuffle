@@ -461,6 +461,73 @@ FROM numbers(1800)`, start.Unix(), teamID)); err != nil {
 
 // newLogQLPostHogE2E creates a database with the PostHog logs schema, dropped
 // when the test ends, and a config pointing at it.
+func TestLogQLLineFilterUsesBodyIndex(t *testing.T) {
+	if os.Getenv("SNUFFLE_E2E") != "1" {
+		t.Skip("set SNUFFLE_E2E=1 to run the ClickHouse e2e test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	cfg, client := newLogQLPostHogE2E(t, ctx)
+	cfg.TeamID = 42
+
+	// Each insert is one part with its own body, so the parts left after index
+	// analysis are the bodies that the index cannot rule out.
+	if err := client.Exec(ctx, "SYSTEM STOP MERGES logs34"); err != nil {
+		t.Fatalf("stop merges: %v", err)
+	}
+	start := time.Now().UTC().Truncate(time.Hour).Add(-2 * time.Hour)
+	for i, body := range []string{"Upstream Rejected 100%_done", "connection refused", "request handled"} {
+		if err := client.Exec(ctx, fmt.Sprintf(
+			"INSERT INTO logs34 (team_id, original_expiry_timestamp, uuid, timestamp, observed_timestamp, body, service_name) SELECT 42, now() + toIntervalDay(30), toString(%d), toDateTime64(%d, 6, 'UTC'), now(), %s, 'api'",
+			i, start.Unix(), sqlString(body),
+		)); err != nil {
+			t.Fatalf("seed logs: %v", err)
+		}
+	}
+
+	for _, tt := range []struct {
+		filter    string
+		wantParts string
+		wantRows  int
+	}{
+		{`|= "Upstream Rejected"`, "Parts: 1/3", 1},
+		{`|= "100%_done"`, "Parts: 1/3", 1},
+		{`|= "Rejected" or "refused"`, "Parts: 2/3", 2},
+		{`|= "upstream rejected"`, "Parts: 1/3", 0},
+	} {
+		t.Run(tt.filter, func(t *testing.T) {
+			selector, err := parseLogQLSelector(`{service_name="api"} ` + tt.filter)
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			sql := logQLSelectSQL(cfg, *selector, start.UnixNano(), start.Add(time.Hour).UnixNano(), 100, "backward")
+			var plan []string
+			if err := client.QueryRows(ctx, "EXPLAIN indexes = 1 "+sql, func(row clickHouseRow) error {
+				var line string
+				if err := row.Scan(&line); err != nil {
+					return err
+				}
+				plan = append(plan, line)
+				return nil
+			}); err != nil {
+				t.Fatalf("explain: %v", err)
+			}
+			_, index, found := strings.Cut(strings.Join(plan, "\n"), "idx_body_ngram3")
+			if !found || !strings.Contains(index, tt.wantParts) {
+				t.Fatalf("plan does not use idx_body_ngram3 with %q:\n%s", tt.wantParts, strings.Join(plan, "\n"))
+			}
+			rows, err := scanLogRows(ctx, client, sql)
+			if err != nil {
+				t.Fatalf("query: %v", err)
+			}
+			if len(rows) != tt.wantRows {
+				t.Fatalf("rows = %d, want %d", len(rows), tt.wantRows)
+			}
+		})
+	}
+}
+
 func newLogQLPostHogE2E(t *testing.T, ctx context.Context) (Config, *ClickHouseClient) {
 	t.Helper()
 	dbName := fmt.Sprintf("snuffle_logql_posthog_%d", time.Now().UnixNano())

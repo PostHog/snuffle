@@ -781,6 +781,31 @@ func TestParseLogQLRejectsDanglingLineFilterOr(t *testing.T) {
 	}
 }
 
+func TestLogQLLineFilterConditionHintsBodyIndex(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		query string
+		want  string
+	}{
+		{"lowercases ASCII only, as ClickHouse lower does", `|= "Échec Paiement"`, `position(body, 'Échec Paiement') > 0 AND indexHint(lower(body) LIKE '%Échec paiement%')`},
+		{"escapes LIKE wildcards", "|= `100%_a\\b`", `position(body, '100%_a\\b') > 0 AND indexHint(lower(body) LIKE '%100\\%\\_a\\\\b%')`},
+		{"hints every alternative", `|= "timeout" or "refused"`, `(position(body, 'timeout') > 0 OR position(body, 'refused') > 0) AND indexHint(lower(body) LIKE '%timeout%' OR lower(body) LIKE '%refused%')`},
+		{"no hint when an alternative is too short", `|= "timeout" or "ab"`, `(position(body, 'timeout') > 0 OR position(body, 'ab') > 0)`},
+		{"no hint for a negative filter", `!= "timeout"`, `position(body, 'timeout') = 0`},
+		{"no hint for a regex", `|~ "time.*out"`, `match(body, 'time.*out')`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			selector, err := parseLogQLSelector(`{app="api"} ` + tt.query)
+			if err != nil {
+				t.Fatalf("parseLogQLSelector returned error: %v", err)
+			}
+			if got := logQLLineFilterCondition(*selector.stages[0].lineFilter); got != tt.want {
+				t.Fatalf("condition = %s\nwant        %s", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestLogQLSelectSQLUsesSnuffleLogsSchema(t *testing.T) {
 	cfg := Config{
 		CHDatabase:      "snuffle",
