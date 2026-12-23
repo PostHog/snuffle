@@ -1913,10 +1913,13 @@ func logQLLineFilterCondition(f logQLLineFilter) string {
 	return "(" + strings.Join(conditions, connector) + ")"
 }
 
+var logQLLikeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
 func logQLLineFilterOneCondition(f logQLLineFilter) string {
 	switch f.op {
 	case "|=":
-		return "position(body, " + sqlString(f.value) + ") > 0"
+		// The ngram index is on lower(body), so position(body, ...) alone cannot use it.
+		return "position(body, " + sqlString(f.value) + ") > 0 AND indexHint(lower(body) LIKE lower(" + sqlString("%"+logQLLikeEscaper.Replace(f.value)+"%") + "))"
 	case "!=":
 		return "position(body, " + sqlString(f.value) + ") = 0"
 	case "|~":

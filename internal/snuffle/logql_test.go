@@ -736,7 +736,7 @@ func TestLogQLLineFilterAlternativesSQL(t *testing.T) {
 		query string
 		want  string
 	}{
-		{`{app="api"} |= "a" or "b"`, "(position(body, 'a') > 0 OR position(body, 'b') > 0)"},
+		{`{app="api"} |= "a" or "b"`, "(position(body, 'a') > 0 AND indexHint(lower(body) LIKE lower('%a%')) OR position(body, 'b') > 0 AND indexHint(lower(body) LIKE lower('%b%')))"},
 		{`{app="api"} != "a" or "b"`, "(position(body, 'a') = 0 AND position(body, 'b') = 0)"},
 	} {
 		selector, err := parseLogQLSelector(tt.query)
@@ -755,7 +755,7 @@ func TestLogQLLineFilterAlternativesSQL(t *testing.T) {
 	if !ok {
 		t.Fatal("line filter alternatives were not pushed to SQL")
 	}
-	if sql := strings.Join(plan.selectorFilters, " "); !strings.Contains(sql, "(position(body, 'a') > 0 OR position(body, 'b') > 0)") {
+	if sql := strings.Join(plan.selectorFilters, " "); !strings.Contains(sql, "(position(body, 'a') > 0 AND indexHint(lower(body) LIKE lower('%a%')) OR position(body, 'b') > 0 AND indexHint(lower(body) LIKE lower('%b%')))") {
 		t.Fatalf("metric SQL %s lacks the alternatives", sql)
 	}
 
